@@ -3,12 +3,22 @@
 A Windows desktop app (Python, PySide6 and Telethon) for growing **your own** Telegram group or channel
 with people who **agreed to join**: your customers, your contacts, and people who asked to join.
 
+## Download
+
+**[⬇ Download the latest Windows installer](https://github.com/hengcoder9/addmember-tg/releases/latest)**:
+open the page and click `TG-Member-Manager-Setup-<version>.exe` under **Assets**.
+
+It installs for your Windows user only (no admin prompt), with Start menu and desktop shortcuts. You don't
+need Python. On the first start the app asks once for your Telegram app keys (see [First-time setup](#first-time-setup)).
+Windows SmartScreen may warn that the app is unrecognized, because it isn't code-signed: click
+**More info → Run anyway**.
+
 | Tab | What it does |
 |---|---|
 | **Members** | Import an Excel/CSV list of people who agreed to join → **Check list** shows each person's Telegram name and photo → **Start adding** adds them to your group one at a time, with a wait between adds and a daily cap. Live table (Ready / Done / Already member / Privacy / Link sent / Skipped / Failed), counters, progress bar, log, **Export results** to Excel. |
 | **Join Requests** | People who opened an "approval needed" invite link. Approve / decline selected, or all. |
 | **Invite Links** | Make one tracked link per place you share it (Facebook ad, TikTok, page post…). "Joined" shows how many people came from each link. Copy / revoke. |
-| **Account** | Log in with your Telegram account (phone → code → 2-step password if you have one). |
+| **Account** | Log in with your Telegram account by QR code or phone number. Keep up to 3 of your own accounts and switch between them. |
 
 What the app does **not** do, on purpose: copy members out of other people's groups, rotate several accounts,
 or choose people by online status. Telegram treats those as spam, and they get accounts banned.
@@ -28,8 +38,11 @@ py -3 -m venv .venv
 ## First-time setup
 
 1. Open <https://my.telegram.org/apps>, log in with your phone, create an app (any name).
-2. In the app's **Account** tab paste **API ID** and **API hash**, type your phone (`+855…`), press **Connect**.
-3. Enter the login code Telegram sends to your Telegram app (and your 2-step password if asked).
+2. On the app's **App keys** screen paste **App api_id** and **App api_hash**, then press **Save and continue**.
+   This is asked only once (builds with keys built in skip it).
+3. Log in: scan the QR code with Telegram on your phone (**Settings → Devices → Link Desktop Device**), or
+   choose **Phone number**, type it (`+855…`) and enter the code Telegram sends you, plus your two-step
+   password if you have one.
 
 Everything (settings, login session, daily counters) stays on this PC in the `data\` folder.
 **Don't share `data\sessions\`.** Anyone with that file is logged in as you.
