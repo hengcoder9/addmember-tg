@@ -1,0 +1,99 @@
+# TG Member Manager
+
+A Windows desktop app (Python, PySide6 and Telethon) for growing **your own** Telegram group or channel
+with people who **agreed to join**: your customers, your contacts, and people who asked to join.
+
+| Tab | What it does |
+|---|---|
+| **Members** | Import an Excel/CSV list of people who agreed to join → **Check list** shows each person's Telegram name and photo → **Start adding** adds them to your group one at a time, with a wait between adds and a daily cap. Live table (Ready / Done / Already member / Privacy / Link sent / Skipped / Failed), counters, progress bar, log, **Export results** to Excel. |
+| **Join Requests** | People who opened an "approval needed" invite link. Approve / decline selected, or all. |
+| **Invite Links** | Make one tracked link per place you share it (Facebook ad, TikTok, page post…). "Joined" shows how many people came from each link. Copy / revoke. |
+| **Account** | Log in with your Telegram account (phone → code → 2-step password if you have one). |
+
+What the app does **not** do, on purpose: copy members out of other people's groups, rotate several accounts,
+or choose people by online status. Telegram treats those as spam, and they get accounts banned.
+
+## Run it
+
+Double-click **`run.bat`**. The first time, it creates `.venv` and installs the packages (needs Python 3.10+).
+
+Or from PowerShell:
+
+```powershell
+py -3 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python main.py
+```
+
+## First-time setup
+
+1. Open <https://my.telegram.org/apps>, log in with your phone, create an app (any name).
+2. In the app's **Account** tab paste **API ID** and **API hash**, type your phone (`+855…`), press **Connect**.
+3. Enter the login code Telegram sends to your Telegram app (and your 2-step password if asked).
+
+Everything (settings, login session, daily counters) stays on this PC in the `data\` folder.
+**Don't share `data\sessions\`.** Anyone with that file is logged in as you.
+
+## The list file
+
+Excel (`.xlsx`) or CSV with a header row. Column names it understands:
+
+| username | phone | name |
+|---|---|---|
+| @sokdara | | Sok Dara |
+| | +85512345678 | Kim Sreyneang |
+
+`username` also accepts `t.me/name` links. Header names are matched loosely ("Telegram Username", "Mobile No." …).
+A file with no header works too: one `@username` or `+855…` phone per line (bare words are ignored, so a stray
+header can't become a username). Phones need a country code (`+855…` or `855…`); Khmer digits are fine. If Excel shows
+a number like `8.55E+11`, format the column as **Text** and re-type it. Skipped rows are listed when you import.
+Duplicates are removed. See `sample_list.csv`.
+
+People looked up **by phone** are saved to your Telegram contacts. That's how Telegram finds an account
+from a number.
+
+## Adding: how it behaves
+
+- **Start adding** only works after you tick *"Everyone on this list agreed to be added to my group"*.
+- People already in the group are skipped (**Already member**) and don't count toward the daily cap.
+- **Privacy**: the person's Telegram settings don't allow being added. If you tick *"send them the invite link
+  instead"*, they get your message with the group link (edit the text with **Edit message…**, using `{name}`,
+  `{group}` and `{link}`).
+- **Wait between adds** (default 30 s, minimum 10 s) and **Max per day** (default 40) are per account.
+  Every add request (even a refused one) and every invite link sent counts toward the daily maximum. The count
+  is saved, so it survives restarts. Only one copy of the app can run at a time.
+- If Telegram asks to wait (FLOOD_WAIT), the app waits and retries. If the wait is longer than 15 minutes, it
+  stops and leaves the rest **Ready** for later.
+- If Telegram says the account is limited (**PEER_FLOOD**), the app stops right away. Stop for the day;
+  continuing makes the limit longer.
+- If the group is full, or you lost the right to add people, the app also stops. The person it was on stays
+  **Ready**, so they're tried on the next run.
+
+A slower pace and a smaller daily cap are safer. A new account, or one that adds many people at once, gets
+limited faster.
+
+## Files
+
+```
+main.py                    entry point
+tgmanager/worker.py        Telegram logic (background thread + asyncio)
+tgmanager/listio.py        import list / export results
+tgmanager/store.py         settings + daily counter (data/*.json)
+tgmanager/ui/              PySide6 windows and tabs (theme.py = colours)
+```
+
+## Build the Windows installer
+
+Needs PyInstaller (`.venv\Scripts\python -m pip install pyinstaller`) and Inno Setup 6
+(`winget install JRSoftware.InnoSetup`). Then:
+
+```powershell
+.venv\Scripts\python packaging\build.py
+```
+
+Output: `dist\installer\TG-Member-Manager-Setup-<version>.exe` (version is in `tgmanager\__init__.py`).
+It installs per user (no admin prompt) to `%LOCALAPPDATA%\Programs\TG Member Manager`, adds Start menu /
+desktop shortcuts and an Installed apps entry. The app's `data` folder (login, settings, counters) sits next to
+the exe; upgrades keep it, and the uninstaller asks whether to delete it. To skip the App keys screen for
+everyone who installs it, copy `tgmanager\appkeys_local.example.py` to `tgmanager\appkeys_local.py`
+(git-ignored) and put your keys there before building.

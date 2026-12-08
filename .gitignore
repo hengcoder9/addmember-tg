@@ -1,0 +1,11 @@
+.venv/
+data/
+__pycache__/
+*.pyc
+dist/
+build/
+*.spec
+# Telegram app keys for this build
+tgmanager/appkeys_local.py
+# exported results (people's names and numbers)
+results*.xlsx

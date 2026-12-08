@@ -1,0 +1,1231 @@
+"""Telegram side of the app.
+
+All Telethon work runs on one asyncio loop in a background thread. The UI calls the
+public methods (they return immediately) and listens to the Qt signals below.
+
+What this worker does NOT do, on purpose: scrape members of other groups, rotate
+several accounts, or pick people by online status. It works with one account and
+with a list of people who agreed to join.
+"""
+import asyncio
+import datetime
+import random
+import re
+import threading
+
+from PySide6.QtCore import QObject, Signal
+from telethon import TelegramClient, errors, functions, types, utils
+
+from .appkeys import api_credentials
+from .paths import SESSIONS_DIR
+
+MAX_ACCOUNTS = 3       # like Telegram Desktop: a few of your own accounts, one active at a time
+LEGACY_SESSION = "account"
+
+# Telegram error code -> (row status, explanation, stop the whole run?)
+# Errors about the account or group (stop=True) leave the person Ready, so they are tried next run.
+ADD_ERRORS = {
+    "PEER_FLOOD": ("Ready", "Not tried: Telegram has limited adding on this account (PEER_FLOOD). Stop for today.", True),
+    "USER_PRIVACY_RESTRICTED": ("Privacy", "Their privacy settings don't allow being added", False),
+    "USER_NOT_MUTUAL_CONTACT": ("Skipped", "Not a mutual contact (or recently left the group)", False),
+    "USER_ALREADY_PARTICIPANT": ("Already member", "", False),
+    "USER_CHANNELS_TOO_MUCH": ("Skipped", "This person is in too many groups", False),
+    "USER_KICKED": ("Skipped", "This person was removed from the group", False),
+    "USER_BANNED_IN_CHANNEL": ("Skipped", "This person is banned from the group", False),
+    "USER_BLOCKED": ("Skipped", "This person has blocked you", False),
+    "USER_BOT": ("Skipped", "Bots can only be added as admins", False),
+    "BOT_GROUPS_BLOCKED": ("Skipped", "This bot can't be added to groups", False),
+    "INPUT_USER_DEACTIVATED": ("Skipped", "Account deleted", False),
+    "USER_ID_INVALID": ("Skipped", "Account not valid", False),
+    "CHAT_MEMBER_ADD_FAILED": ("Failed", "Telegram refused this add", False),
+    "USERS_TOO_MUCH": ("Ready", "Not tried: the group is full", True),
+    "CHAT_ADMIN_REQUIRED": ("Ready", "Not tried: you need admin rights to add people here", True),
+    "CHAT_WRITE_FORBIDDEN": ("Ready", "Not tried: you can't add people to this group", True),
+    "CHANNEL_PRIVATE": ("Ready", "Not tried: you are no longer in this group", True),
+    "CHAT_INVITE_PERMISSION_REQUIRED": ("Ready", "Not tried: you don't have the permission to invite here", True),
+}
+
+
+def _now():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _fmt_date(d):
+    if not d:
+        return ""
+    return d.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _display_name(user):
+    name = " ".join(x for x in (getattr(user, "first_name", None), getattr(user, "last_name", None)) if x)
+    return name or getattr(user, "username", None) or str(getattr(user, "id", ""))
+
+
+REF_PREFIX = "Ref: "                       # title prefix that marks a referral link
+REF_NAME_MAX = 32 - len(REF_PREFIX)        # Telegram allows 32 characters in a link title
+
+
+def _invite_row(inv):
+    expired = bool(inv.expire_date and inv.expire_date < datetime.datetime.now(datetime.timezone.utc))
+    return {
+        "link": inv.link, "title": inv.title or ("Primary link" if inv.permanent else ""),
+        "joined": inv.usage or 0, "pending": inv.requested or 0,
+        "limit": inv.usage_limit or 0, "approval": bool(inv.request_needed),
+        "expires": _fmt_date(inv.expire_date) or "Never",
+        "state": "Revoked" if inv.revoked else ("Expired" if expired else "Active"),
+        "permanent": bool(inv.permanent), "created": _fmt_date(inv.date),
+    }
+
+
+def _session_file(name):
+    return SESSIONS_DIR / f"{name}.session"
+
+
+def _avatar_file(name):
+    return SESSIONS_DIR / f"{name}.jpg"
+
+
+def _remove_session_files(name):
+    for f in (_session_file(name), SESSIONS_DIR / f"{name}.session-journal", _avatar_file(name)):
+        try:
+            f.unlink()
+        except OSError:
+            pass
+
+
+def _adopt_legacy_session(phone):
+    """Older versions named the session after the phone number; reuse it so nobody has to log in again."""
+    digits = re.sub(r"[^\d]", "", phone or "")
+    old = SESSIONS_DIR / f"{digits}.session"
+    target = _session_file(LEGACY_SESSION)
+    if digits and old.exists() and not target.exists():
+        try:
+            old.replace(target)
+        except OSError:
+            pass
+
+
+def _human_wait(seconds):
+    seconds = int(seconds or 0)
+    if seconds < 90:
+        return f"{seconds} seconds"
+    minutes = round(seconds / 60)
+    if minutes < 90:
+        return f"{minutes} minutes"
+    return f"about {round(minutes / 60)} hours"
+
+
+class LookupLimited(Exception):
+    """Telegram is throttling phone-number lookups (contacts.importContacts retry_contacts)."""
+
+
+class Worker(QObject):
+    log = Signal(str, str)               # text, level: info | ok | warn | err | step
+    auth_state = Signal(str, str)        # connecting | need_setup | login | need_code | need_password | authorized, problem
+    qr_code = Signal(str)                # tg://login URL to show as a QR code
+    code_sent = Signal(str, str, int)    # phone, where the code went, code length (0 = unknown)
+    password_hint = Signal(str)          # two-step verification hint
+    account = Signal(dict)               # logged-in account info
+    chats = Signal(list)                 # groups/channels you can manage
+    row_update = Signal(int, dict)       # row index, changed fields
+    progress = Signal(dict)              # counters for the running job
+    job_state = Signal(str, str)         # job kind (check|add), state (running|paused|stopped|finished)
+    join_requests = Signal(object, object)  # chat id, rows (None = failed to load)
+    invite_links = Signal(object, object)   # chat id, rows (None = failed to load)
+    referrals = Signal(object, object)   # chat id, referral link rows (None = failed to load)
+    contacts = Signal(object)            # your saved Telegram contacts (None = failed to load)
+    accounts_changed = Signal(list)      # saved accounts [{session, id, name, username, phone}], active session
+    importers = Signal(str, object)      # link, people who joined with it (None = failed to load)
+    notice = Signal(str, str)            # title, text (shown as a message box)
+
+    def __init__(self, settings, usage):
+        super().__init__()
+        self.settings = settings
+        self.usage = usage
+        self.client = None
+        self.me = None
+        self._phone = None
+        self._code_hash = None
+        self._qr_future = None
+        self.session = settings.get("active_session") or LEGACY_SESSION   # session file in use
+        self._client_session = None   # session the current client was opened with
+        self._return_to = None        # account to go back to if adding another one is cancelled
+        self._chats = {}          # peer id -> entity
+        self._people = {}         # row index -> resolved User
+        self._contacts = {}       # user id -> User, from your own contact list
+        self._req_users = {}      # chat id -> {user id: User}
+        self._link_cache = {}     # chat id -> invite link used for privacy fallback
+        self._job = None
+        self._stop = False
+        self._paused = False
+        self.loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._run_loop, name="telegram", daemon=True)
+        self._thread.start()
+
+    # ------------------------------------------------------------------ plumbing
+    def _run_loop(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def _submit(self, coro, quiet=False):
+        """Run a coroutine on the Telegram loop. quiet=True: errors go to the log only, no pop-up."""
+        return asyncio.run_coroutine_threadsafe(self._guard(coro, quiet), self.loop)
+
+    async def _guard(self, coro, quiet=False):
+        try:
+            return await coro
+        except errors.FloodWaitError as e:
+            self.log.emit(f"Telegram asks to wait {e.seconds} seconds before trying this again.", "warn")
+            if not quiet:
+                self.notice.emit("Please wait", f"Telegram asks you to wait {e.seconds} seconds before trying this again.")
+        except errors.RPCError as e:
+            self.log.emit(f"Telegram error: {e.message or e}", "err")
+            if not quiet:
+                self.notice.emit("Telegram error", str(e))
+        except Exception as e:  # keep the loop alive whatever happens
+            self.log.emit(f"{type(e).__name__}: {e}", "err")
+            if not quiet:
+                self.notice.emit("Error", f"{type(e).__name__}: {e}")
+
+    def _authorized(self, quiet=False):
+        if self.client is None or self.me is None:
+            if not quiet:
+                self.notice.emit("Not logged in", "Log in on the Account tab first.")
+            return False
+        return True
+
+    async def _sleep(self, seconds):
+        """Interruptible sleep. Returns False if the job was stopped meanwhile."""
+        end = self.loop.time() + seconds
+        while self.loop.time() < end:
+            if self._stop:
+                return False
+            await asyncio.sleep(min(0.5, end - self.loop.time()))
+        return not self._stop
+
+    async def _wait_if_paused(self):
+        while self._paused and not self._stop:
+            await asyncio.sleep(0.3)
+        return not self._stop
+
+    def shutdown(self):
+        async def _close():
+            self._stop = True
+            if self._qr_future is not None:
+                self._qr_future.cancel()
+            if self.client is not None:
+                await self.client.disconnect()
+        try:
+            asyncio.run_coroutine_threadsafe(_close(), self.loop).result(timeout=5)
+        except Exception:
+            pass
+        self.loop.call_soon_threadsafe(self.loop.stop)
+
+    # ------------------------------------------------------------------ account
+    # auth_state: connecting | need_setup | login | need_code | need_password | authorized.
+    # The message is empty, or a problem to show the user.
+    def resume(self):
+        """Log back in silently if this computer already has a session."""
+        self._submit(self._resume())
+
+    def start_qr(self):
+        self.cancel_qr()
+        self._qr_future = self._submit(self._qr_login())
+
+    def cancel_qr(self):
+        fut, self._qr_future = self._qr_future, None
+        if fut is not None and not fut.done():
+            fut.cancel()
+
+    def send_code(self, phone):
+        self.cancel_qr()
+        self._submit(self._send_code(phone))
+
+    def resend_code(self):
+        if self._phone:
+            self._submit(self._send_code(self._phone, resend=True))
+
+    def submit_code(self, code):
+        self._submit(self._submit_code(code))
+
+    def submit_password(self, password):
+        self._submit(self._submit_password(password))
+
+    # --- several accounts (yours), one active at a time
+    def accounts(self):
+        return [a for a in (self.settings.get("accounts") or []) if isinstance(a, dict) and a.get("session")]
+
+    def switch_account(self, session):
+        if self._job:
+            self.notice.emit("Job running", "Stop the running job before switching accounts.")
+            return
+        if session == self.session and self.me is not None:
+            return
+        self.cancel_qr()
+        self._submit(self._switch(session))
+
+    def add_account(self):
+        if self._job:
+            self.notice.emit("Job running", "Stop the running job before adding an account.")
+            return
+        if len(self.accounts()) >= MAX_ACCOUNTS:
+            self.notice.emit("Account limit", f"You can keep up to {MAX_ACCOUNTS} accounts. Log out of one first.")
+            return
+        self.cancel_qr()
+        self._submit(self._add_account())
+
+    def cancel_add_account(self):
+        if self._return_to:
+            self.switch_account(self._return_to)
+
+    async def _reset_connection(self):
+        """Disconnect and forget everything that belongs to the current account."""
+        self._stop = True
+        if self.client is not None:
+            try:
+                await self.client.disconnect()
+            except Exception:
+                pass
+        self.client = None
+        self._client_session = None
+        self.me = None
+        self._phone = self._code_hash = None
+        self._chats = {}
+        self._people.clear()
+        self._contacts = {}
+        self._link_cache.clear()
+        self._req_users.clear()
+        self.chats.emit([])
+        self._stop = False
+
+    async def _switch(self, session):
+        await self._reset_connection()
+        self._return_to = None
+        self.session = session
+        self.settings.set(active_session=session)
+        self._emit_accounts()
+        await self._resume()
+
+    async def _add_account(self):
+        known = {a["session"] for a in self.accounts()}
+        self._return_to = self.session if (self.me is not None and self.session in known) else self._return_to
+        await self._reset_connection()
+        n = 1
+        while f"acc{n}" in known or _session_file(f"acc{n}").exists():
+            n += 1
+        self.session = f"acc{n}"   # becomes active (and saved) once the login succeeds
+        self._emit_accounts()
+        self.auth_state.emit("login", "")
+
+    def _emit_accounts(self):
+        self.accounts_changed.emit(self.accounts())
+
+    def _remember_account(self, avatar):
+        """Save the logged-in account in the account list (one entry per Telegram user)."""
+        me = self.me
+        accounts = []
+        for a in self.accounts():
+            if a.get("id") == me.id and a["session"] != self.session:
+                _remove_session_files(a["session"])   # same person logged in twice: keep the new login
+                continue
+            if a["session"] != self.session:
+                accounts.append(a)
+        entry = {"session": self.session, "id": me.id, "name": _display_name(me),
+                 "username": me.username or "", "phone": f"+{me.phone}" if me.phone else ""}
+        old_index = next((i for i, a in enumerate(self.accounts()) if a["session"] == self.session), None)
+        accounts.insert(old_index if old_index is not None else len(accounts), entry)
+        self.settings.set(accounts=accounts, active_session=self.session)
+        self._return_to = None
+        if avatar:
+            try:
+                _avatar_file(self.session).write_bytes(avatar)
+            except OSError:
+                pass
+        else:
+            try:
+                _avatar_file(self.session).unlink()
+            except OSError:
+                pass
+        self._emit_accounts()
+
+    def keys_changed(self):
+        """App keys were edited: drop the client so the next login uses the new ones."""
+        self.cancel_qr()
+        self._submit(self._drop_client())
+
+    def logout(self):
+        self.cancel_qr()
+        self._submit(self._logout())
+
+    async def _drop_client(self):
+        if self.client is not None:
+            await self.client.disconnect()
+        self.client = None
+        self.me = None
+        self._chats = {}
+        self._people.clear()
+        self._link_cache.clear()
+        self._req_users.clear()
+        self.chats.emit([])
+        self.auth_state.emit("login", "")
+
+    async def _ensure_client(self):
+        """Create and connect the client. False (and need_setup emitted) when there are no app keys."""
+        creds = api_credentials(self.settings)
+        if creds is None:
+            self.auth_state.emit("need_setup", "")
+            return False
+        api_id, api_hash = creds
+        if self.client is not None and (self.client.api_id != api_id or self.client.api_hash != api_hash
+                                        or self._client_session != self.session):
+            await self.client.disconnect()
+            self.client = None
+        if self.client is None:
+            if self.session == LEGACY_SESSION:
+                _adopt_legacy_session(self.settings.get("phone"))
+            self._client_session = self.session
+            self.client = TelegramClient(
+                str(SESSIONS_DIR / self.session), api_id, api_hash,
+                device_model="TG Member Manager", system_version="Windows", app_version="1.1",
+                flood_sleep_threshold=0,  # every FLOOD_WAIT reaches our own logged, cancellable wait
+            )
+        if not self.client.is_connected():
+            await self.client.connect()
+        return True
+
+    async def _auth_errors(self, coro, state="login"):
+        """Run a login step; turn the usual failures into a friendly message. True on success."""
+        try:
+            await coro
+            return True
+        except errors.ApiIdInvalidError:
+            self.auth_state.emit("need_setup", "Telegram didn't accept these app keys. Copy them again from my.telegram.org.")
+        except errors.PhoneNumberInvalidError:
+            self.auth_state.emit("login", "That phone number isn't valid. Check the country code and number.")
+        except errors.PhoneNumberBannedError:
+            self.auth_state.emit("login", "Telegram has banned this phone number.")
+        except errors.PhoneNumberUnoccupiedError:
+            self.auth_state.emit("login", "No Telegram account uses this number. Create one in the Telegram app first.")
+        except (errors.FloodWaitError, errors.PhoneNumberFloodError) as e:
+            wait = getattr(e, "seconds", 0)
+            self.auth_state.emit(state, f"Too many tries. Telegram asks you to wait {_human_wait(wait)}." if wait
+                                 else "Too many tries. Wait a while and try again.")
+        except (OSError, ConnectionError) as e:
+            self.auth_state.emit(state, f"Can't reach Telegram. Check your internet connection. ({e})")
+        except errors.SessionPasswordNeededError:
+            raise
+        except Exception as e:  # never leave the Account tab stuck on "Connecting…"
+            self.log.emit(f"Login problem: {type(e).__name__}: {e}", "err")
+            self.auth_state.emit(state, f"Login failed: {getattr(e, 'message', None) or e}")
+        return False
+
+    async def _resume(self):
+        if api_credentials(self.settings) is None:
+            self.auth_state.emit("need_setup", "")
+            return
+        if self.session == LEGACY_SESSION:
+            _adopt_legacy_session(self.settings.get("phone"))
+        self._emit_accounts()
+        if not _session_file(self.session).exists():
+            self.auth_state.emit("login", "")
+            return
+        self.auth_state.emit("connecting", "Logging you back in…")
+        authorized = []
+
+        async def check():
+            if await self._ensure_client():
+                authorized.append(await self.client.is_user_authorized())
+        if not await self._auth_errors(check()) or not authorized:
+            return
+        if authorized[0]:
+            await self._after_login_safe()
+        else:
+            self.auth_state.emit("login", "")
+
+    async def _qr_login(self):
+        state = {}
+
+        async def run():
+            if not await self._ensure_client():
+                state["stop"] = True
+                return
+            if await self.client.is_user_authorized():
+                return
+            qr = await self.client.qr_login()
+            while True:
+                self.qr_code.emit(qr.url)
+                left = (qr.expires - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+                try:
+                    await qr.wait(timeout=max(5.0, left))
+                    return
+                except asyncio.TimeoutError:
+                    await qr.recreate()   # codes last about 30 s; show a fresh one
+        try:
+            if not await self._auth_errors(run()) or state.get("stop"):
+                return
+        except errors.SessionPasswordNeededError:
+            await self._password_needed()
+            return
+        await self._after_login_safe()
+
+    async def _send_code(self, phone, resend=False):
+        self.auth_state.emit("connecting", "Sending a new code…" if resend else "Sending your login code…")
+        sent = []
+
+        async def run():
+            if not await self._ensure_client():
+                return
+            if await self.client.is_user_authorized():
+                sent.append(None)
+                return
+            sent.append(await self.client.send_code_request(phone))
+        if not await self._auth_errors(run(), "need_code" if resend else "login") or not sent:
+            return
+        if sent[0] is None:
+            await self._after_login_safe()
+            return
+        result = sent[0]
+        self._phone = phone
+        self._code_hash = result.phone_code_hash
+        self.settings.set(phone=phone)
+        kind = type(result.type).__name__
+        if kind == "SentCodeTypeApp":
+            where = "Telegram sent the code to your Telegram app (look for a message from “Telegram”)."
+        elif kind == "SentCodeTypeSms":
+            where = "Telegram sent the code by SMS."
+        elif kind in ("SentCodeTypeCall", "SentCodeTypeFlashCall", "SentCodeTypeMissedCall"):
+            where = "Telegram is calling you with the code."
+        else:
+            where = "Telegram sent you a login code."
+        self.code_sent.emit(phone, where, int(getattr(result.type, "length", 0) or 0))
+        self.auth_state.emit("need_code", "")
+
+    async def _submit_code(self, code):
+        if self.client is None or not self._code_hash:
+            self.auth_state.emit("login", "Ask for a code first.")
+            return
+        self.auth_state.emit("connecting", "Checking the code…")
+        try:
+            await self.client.sign_in(phone=self._phone, code=code.strip(), phone_code_hash=self._code_hash)
+        except errors.SessionPasswordNeededError:
+            await self._password_needed()
+            return
+        except errors.PhoneCodeInvalidError:
+            self.auth_state.emit("need_code", "That code is wrong. Try again.")
+            return
+        except errors.PhoneCodeExpiredError:
+            self.auth_state.emit("need_code", "That code expired. Press “Send a new code”.")
+            return
+        except errors.PhoneNumberUnoccupiedError:
+            self.auth_state.emit("login", "No Telegram account uses this number. Create one in the Telegram app first.")
+            return
+        except errors.FloodWaitError as e:
+            self.auth_state.emit("need_code", f"Too many tries. Telegram asks you to wait {_human_wait(e.seconds)}.")
+            return
+        except (OSError, ConnectionError) as e:
+            self.auth_state.emit("need_code", f"Can't reach Telegram. Check your internet connection. ({e})")
+            return
+        except Exception as e:
+            self.log.emit(f"Login problem: {type(e).__name__}: {e}", "err")
+            self.auth_state.emit("need_code", f"Login failed: {getattr(e, 'message', None) or e}")
+            return
+        await self._after_login_safe("need_code")
+
+    async def _password_needed(self, problem=""):
+        hint = ""
+        try:
+            pw = await self.client(functions.account.GetPasswordRequest())
+            hint = pw.hint or ""
+        except Exception:
+            pass
+        self.password_hint.emit(hint)
+        self.auth_state.emit("need_password", problem)
+
+    async def _submit_password(self, password):
+        if self.client is None:
+            self.auth_state.emit("login", "Start the login again.")
+            return
+        self.auth_state.emit("connecting", "Checking your password…")
+        try:
+            await self.client.sign_in(password=password)
+        except errors.PasswordHashInvalidError:
+            self.auth_state.emit("need_password", "Wrong password. Try again.")
+            return
+        except errors.FloodWaitError as e:
+            self.auth_state.emit("need_password", f"Too many tries. Telegram asks you to wait {_human_wait(e.seconds)}.")
+            return
+        except (OSError, ConnectionError) as e:
+            self.auth_state.emit("need_password", f"Can't reach Telegram. Check your internet connection. ({e})")
+            return
+        except Exception as e:
+            self.log.emit(f"Login problem: {type(e).__name__}: {e}", "err")
+            self.auth_state.emit("need_password", f"Login failed: {getattr(e, 'message', None) or e}")
+            return
+        await self._after_login_safe("need_password")
+
+    async def _after_login_safe(self, state="login"):
+        """_after_login, but a failure returns the Account tab to `state` instead of leaving it stuck."""
+        try:
+            await self._after_login()
+        except Exception as e:
+            self.me = None
+            self.log.emit(f"Login problem: {type(e).__name__}: {e}", "err")
+            self.auth_state.emit("login", f"Loading your account failed: {getattr(e, 'message', None) or e}")
+
+    async def _after_login(self):
+        self.me = await self.client.get_me()
+        self._code_hash = None
+        avatar = None
+        try:
+            avatar = await self.client.download_profile_photo(self.me, file=bytes, download_big=False)
+        except Exception:
+            pass
+        self._remember_account(avatar)
+        self.account.emit({
+            "id": self.me.id, "name": _display_name(self.me), "username": self.me.username or "",
+            "phone": self.me.phone or "", "avatar": avatar, "session": self.session,
+        })
+        self.auth_state.emit("authorized", "")
+        self.log.emit(f"Logged in as {_display_name(self.me)}", "ok")
+        await self._load_chats()
+
+    async def _logout(self):
+        self._stop = True
+        ok = False
+        if self.client is not None:
+            try:
+                ok = await self.client.log_out()   # False (no exception) when Telegram refused
+            except Exception:
+                ok = False
+            if not ok:
+                try:
+                    await self.client.disconnect()
+                except Exception:
+                    pass
+        if not ok:
+            # make sure this computer is logged out even if Telegram didn't confirm it
+            f = _session_file(self.session)
+            for f in (f, f.with_name(f.name + "-journal")):
+                try:
+                    f.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    self.log.emit(f"Couldn't delete {f.name}: {e}", "err")
+            self.log.emit("Telegram didn't confirm the logout; the login was removed from this computer. "
+                          "You can also end the session in Telegram → Settings → Devices.", "warn")
+        self.client = None
+        self.me = None
+        self._phone = self._code_hash = None
+        self._chats = {}
+        self._people.clear()
+        self._link_cache.clear()
+        self._req_users.clear()
+        self.chats.emit([])
+        self._client_session = None
+        self.log.emit("Logged out.", "info")
+        gone = self.session
+        _remove_session_files(gone)
+        rest = [a for a in self.accounts() if a["session"] != gone]
+        self.settings.set(accounts=rest)
+        self._stop = False
+        if rest:   # carry on with another of your saved accounts
+            await self._switch(rest[0]["session"])
+            return
+        self._emit_accounts()
+        self.auth_state.emit("login", "")
+
+    # ------------------------------------------------------------------ chats
+    def load_chats(self):
+        if self._authorized():
+            self._submit(self._load_chats())
+
+    async def _load_chats(self):
+        out, chats = [], {}
+        async for d in self.client.iter_dialogs():
+            e = d.entity
+            if isinstance(e, types.Channel):
+                if e.left:
+                    continue
+                is_admin = bool(e.creator or e.admin_rights)
+                admin_invite = bool(e.creator or (e.admin_rights and e.admin_rights.invite_users))
+                members_invite = bool(e.megagroup
+                                      and not (e.default_banned_rights and e.default_banned_rights.invite_users)
+                                      and not (e.banned_rights and e.banned_rights.invite_users))
+                kind = "Group" if e.megagroup else "Channel"
+            elif isinstance(e, types.Chat):
+                if e.left or e.deactivated or getattr(e, "migrated_to", None):
+                    continue
+                is_admin = bool(e.creator or e.admin_rights)
+                admin_invite = bool(e.creator or (e.admin_rights and e.admin_rights.invite_users))
+                members_invite = not (e.default_banned_rights and e.default_banned_rights.invite_users)
+                kind = "Basic group"
+            else:
+                continue
+            can_add = admin_invite or members_invite
+            if not (can_add or is_admin):
+                continue
+            pid = utils.get_peer_id(e)
+            chats[pid] = e
+            out.append({
+                "id": pid, "title": e.title, "kind": kind, "is_admin": is_admin,
+                "can_add": can_add, "can_manage_links": admin_invite,
+                "username": getattr(e, "username", None) or "",
+                "members": getattr(e, "participants_count", None),
+            })
+        out.sort(key=lambda c: (not c["is_admin"], c["title"].lower()))
+        self._chats = chats
+        self.chats.emit(out)
+        self.log.emit(f"Found {len(out)} groups/channels you can add people to or manage.", "info")
+
+    # ------------------------------------------------------------------ jobs
+    def pause(self, paused):
+        self._paused = paused
+        if self._job:
+            self.job_state.emit(self._job, "paused" if paused else "running")
+
+    def stop(self):
+        self._stop = True
+        self._paused = False
+
+    def busy(self):
+        return self._job is not None
+
+    # --- your own contacts
+    def load_contacts(self):
+        if self._authorized(quiet=True):
+            self._submit(self._load_contacts(), quiet=True)
+        else:
+            self.contacts.emit(None)
+
+    async def _load_contacts(self):
+        try:
+            res = await self.client(functions.contacts.GetContactsRequest(hash=0))
+        except Exception:
+            self.contacts.emit(None)
+            raise
+        users = [u for u in getattr(res, "users", [])
+                 if isinstance(u, types.User) and not (u.deleted or u.bot or u.is_self)]
+        self._contacts = {u.id: u for u in users}
+        rows = [{"id": u.id, "name": _display_name(u), "username": u.username or "",
+                 "phone": f"+{u.phone}" if u.phone else "", "mutual": bool(u.mutual_contact)} for u in users]
+        rows.sort(key=lambda r: (not r["mutual"], r["name"].lower()))
+        self.log.emit(f"Loaded {len(rows)} contacts ({sum(r['mutual'] for r in rows)} mutual).", "info")
+        self.contacts.emit(rows)
+
+    def use_contacts(self, pairs):
+        """pairs: [(row index, user id)] for rows picked from your contacts: mark them Ready."""
+        async def run():
+            for idx, uid in pairs:
+                u = self._contacts.get(uid)
+                if u is None:
+                    continue
+                self._people[idx] = u
+                self.row_update.emit(idx, {
+                    "status": "Ready", "user_id": u.id, "tg_name": _display_name(u),
+                    "detail": "Mutual contact" if u.mutual_contact else "In your contacts",
+                })
+        self._submit(run())
+
+    def forget_people(self):
+        """Called when the UI list is replaced."""
+        self._people.clear()
+
+    def check_people(self, rows):
+        """rows: list of (row index, {username, phone, name})."""
+        if self._authorized() and not self.busy():
+            self._job = "check"
+            self._submit(self._run_job("check", self._check_people(rows)))
+
+    def start_adding(self, chat_id, indices, options):
+        if self._authorized() and not self.busy():
+            self._job = "add"
+            self._submit(self._run_job("add", self._add_people(chat_id, indices, options)))
+
+    async def _run_job(self, kind, coro):
+        self._stop = False
+        self._paused = False
+        self.job_state.emit(kind, "running")
+        try:
+            await coro
+        finally:
+            state = "stopped" if self._stop else "finished"
+            self._job = None
+            self._stop = False
+            self._paused = False
+            self.job_state.emit(kind, state)
+
+    # --- check list: look people up so you can see who they are before adding
+    async def _check_people(self, rows):
+        total = len(rows)
+        found = missing = 0
+        self.log.emit(f"[*] Checking {total} people…", "step")
+        for n, (idx, person) in enumerate(rows, 1):
+            if not await self._wait_if_paused():
+                break
+            self.row_update.emit(idx, {"status": "Checking", "detail": ""})
+            user = None
+            while True:
+                try:
+                    user = await self._resolve(person)
+                    break
+                except errors.FloodWaitError as e:
+                    if e.seconds > int(self.settings.get("max_flood_wait")):
+                        self.log.emit(f"Telegram asks to wait {e.seconds}s for lookups. Stopping; try again later.", "err")
+                        self.row_update.emit(idx, {"status": "Pending", "detail": "Not checked yet"})
+                        return
+                    self.log.emit(f"[~] Telegram asks to wait {e.seconds}s before the next lookup.", "warn")
+                    if not await self._sleep(e.seconds + 1):
+                        self.row_update.emit(idx, {"status": "Pending", "detail": "Not checked yet"})
+                        return
+                except LookupLimited:
+                    self.log.emit("[!] Telegram is limiting phone-number lookups right now. Stopped; "
+                                  "press Check list again later (rows not checked stay Pending).", "err")
+                    self.row_update.emit(idx, {"status": "Pending", "detail": "Telegram limited phone lookups; try later"})
+                    self.notice.emit("Lookups limited", "Telegram is limiting phone-number lookups for this account. "
+                                     "Try Check list again in a few hours.")
+                    return
+                except (ValueError, TypeError, errors.UsernameInvalidError, errors.UsernameNotOccupiedError):
+                    break
+                except errors.RPCError as e:
+                    self.log.emit(f"Lookup failed for row {idx + 1}: {e.message}", "warn")
+                    break
+            if user is None:
+                missing += 1
+                self.row_update.emit(idx, {"status": "Not found", "detail": "No Telegram account for this username/phone", "time": _now()})
+            elif not isinstance(user, types.User):
+                missing += 1
+                self.row_update.emit(idx, {"status": "Skipped", "detail": "This is a group or channel, not a person", "time": _now()})
+            elif user.deleted or user.bot:
+                missing += 1
+                self.row_update.emit(idx, {"status": "Skipped", "detail": "Deleted account" if user.deleted else "Bot",
+                                           "user_id": user.id, "time": _now()})
+            else:
+                found += 1
+                self._people[idx] = user
+                avatar = None
+                if user.photo:
+                    try:
+                        avatar = await self.client.download_profile_photo(user, file=bytes, download_big=False)
+                    except Exception:
+                        avatar = None
+                fields = {"status": "Ready", "detail": "", "user_id": user.id,
+                          "tg_name": _display_name(user), "avatar": avatar}
+                if user.username:
+                    fields["username"] = user.username
+                self.row_update.emit(idx, fields)
+            self.progress.emit({"kind": "check", "processed": n, "total": total, "found": found, "missing": missing})
+            from_contacts = person.get("user_id") in self._contacts
+            if n < total and not from_contacts and not await self._sleep(1.5):  # gentle pace for lookups
+                break
+        self.log.emit(f"[*] Check done: {found} found, {missing} not usable.", "ok")
+
+    async def _resolve(self, person):
+        uid = person.get("user_id")
+        if uid and uid in self._contacts:  # picked from your contacts: already known, no lookup
+            return self._contacts[uid]
+        if person.get("username"):
+            return await self.client.get_entity(person["username"])
+        phone = person.get("phone")
+        if not phone:
+            return None
+        name = (person.get("name") or "").strip() or phone
+        first, _, last = name.partition(" ")
+        res = await self.client(functions.contacts.ImportContactsRequest([
+            types.InputPhoneContact(client_id=random.randrange(1, 2 ** 62), phone=phone,
+                                    first_name=first[:64], last_name=last[:64]),
+        ]))
+        if getattr(res, "retry_contacts", None):
+            raise LookupLimited()
+        return res.users[0] if res.users else None
+
+    # --- add people to the chosen group
+    async def _add_people(self, chat_id, indices, opts):
+        entity = self._chats.get(chat_id)
+        if entity is None:
+            self.notice.emit("Pick a group", "Choose the group or channel to add people to.")
+            return
+        account = self.me.id
+        limit = int(opts["daily_limit"])
+        self._link_cache.clear()  # make/reuse a fresh link each run
+        delay = max(10, int(opts["delay"]))
+        stats = {"kind": "add", "total": len(indices), "processed": 0, "added": 0, "already": 0,
+                 "skipped": 0, "failed": 0, "link_sent": 0}
+        self.log.emit(f"[*] Adding {len(indices)} people to “{entity.title}” "
+                      f"(one every {delay}s, max {limit} today).", "step")
+        link_ok = bool(opts.get("send_link"))
+        for n, idx in enumerate(indices, 1):
+            if not await self._wait_if_paused():
+                break
+            today = self.usage.today_total()   # shared by all your accounts on this computer
+            if today >= limit:
+                self.log.emit(f"[!] Daily limit reached ({today}/{limit} adds and links today). "
+                              f"The rest stay Ready for tomorrow.", "warn")
+                self.notice.emit("Daily limit reached", f"{today} adds and invite links today. "
+                                 f"The rest stay Ready for tomorrow.")
+                break
+            user = self._people.get(idx)
+            if user is None:
+                self.row_update.emit(idx, {"status": "Pending", "detail": "Press Check list first"})
+                continue
+            self.row_update.emit(idx, {"status": "Adding", "detail": ""})
+            status, detail, fatal, attempted = await self._add_one(entity, user)
+            # every invite request counts toward the daily cap, whether or not it worked
+            if attempted and status not in ("Already member", "Ready"):
+                self.usage.add(account)
+            if status == "Privacy" and link_ok and self.usage.today_total() < limit:
+                sent, why, stop_links = await self._send_link(entity, user, opts.get("link_message", ""))
+                if sent:
+                    status, detail = "Link sent", "Couldn't add (privacy); sent them the invite link instead"
+                    stats["link_sent"] += 1
+                    self.usage.add(account)
+                else:
+                    detail = f"{detail}. Link not sent: {why}"
+                if stop_links:
+                    link_ok = False
+            if status == "Done":
+                stats["added"] += 1
+            elif status == "Already member":
+                stats["already"] += 1
+            elif status in ("Failed",):
+                stats["failed"] += 1
+            elif status == "Ready":  # not tried yet (stopped / long wait); stays Ready for next run
+                pass
+            elif status != "Link sent":
+                stats["skipped"] += 1
+            stats["processed"] = n
+            stats["today"] = self.usage.today_total()
+            stats["limit"] = limit
+            self.row_update.emit(idx, {"status": status, "detail": detail, "time": _now()})
+            self.progress.emit(dict(stats))
+            level = {"Done": "ok", "Already member": "info", "Link sent": "ok", "Failed": "err"}.get(status, "warn")
+            self.log.emit(
+                f"[+] Adding\n   - Index : {idx + 1}\n   - Name : {_display_name(user)}\n"
+                f"   - Username : {user.username or '-'}\n   - Result : {status}{(' - ' + detail) if detail else ''}\n"
+                f"   - Used today : {stats['today']}/{limit}", level)
+            if fatal:
+                self.log.emit(f"[!] Stopped: {detail}", "err")
+                self.notice.emit("Stopped", detail)
+                break
+            if n < len(indices):
+                wait = delay if attempted else 2
+                if attempted:
+                    self.log.emit(f"[~] Waiting {wait} seconds", "info")
+                if not await self._sleep(wait):
+                    break
+        self.log.emit(
+            f"[*] Finished: {stats['added']} added, {stats['already']} already members, "
+            f"{stats['link_sent']} links sent, {stats['skipped']} skipped, {stats['failed']} failed.", "ok")
+
+    async def _add_one(self, entity, user):
+        """Returns (status, detail, stop_run, made_an_invite_call)."""
+        input_user = utils.get_input_user(user)
+        max_wait = int(self.settings.get("max_flood_wait"))
+        while True:
+            try:
+                if isinstance(entity, types.Channel):
+                    try:
+                        part = (await self.client(functions.channels.GetParticipantRequest(entity, input_user))).participant
+                        if isinstance(part, types.ChannelParticipantBanned):
+                            return "Skipped", "This person was removed or banned from the group", False, False
+                        if not isinstance(part, types.ChannelParticipantLeft):
+                            return "Already member", "", False, False
+                    except errors.UserNotParticipantError:
+                        pass
+                    except errors.FloodWaitError:
+                        raise
+                    except errors.RPCError:
+                        pass  # can't check (e.g. not admin) - just try to add
+                    res = await self.client(functions.channels.InviteToChannelRequest(entity, [input_user]))
+                else:
+                    res = await self.client(functions.messages.AddChatUserRequest(entity.id, input_user, fwd_limit=50))
+                missing = getattr(res, "missing_invitees", None) or []
+                if any(getattr(m, "user_id", None) == user.id for m in missing):
+                    return "Privacy", ADD_ERRORS["USER_PRIVACY_RESTRICTED"][1], False, True
+                return "Done", "", False, True
+            except errors.FloodWaitError as e:
+                if e.seconds > max_wait:
+                    return "Ready", f"Telegram asks to wait {e.seconds // 60} min. Try again later", True, True
+                self.log.emit(f"[~] Telegram asks to wait {e.seconds}s. Waiting, then retrying.", "warn")
+                if not await self._sleep(e.seconds + 2):
+                    return "Ready", "Stopped while waiting", False, False
+            except errors.RPCError as e:
+                code = (e.message or "").upper()
+                status, detail, fatal = ADD_ERRORS.get(code, ("Failed", f"Telegram error: {code or e}", False))
+                return status, detail, fatal, True
+
+    async def _invite_link_for(self, entity):
+        pid = utils.get_peer_id(entity)
+        if pid in self._link_cache:
+            return self._link_cache[pid]
+        if getattr(entity, "username", None):
+            link = f"https://t.me/{entity.username}"
+        else:
+            res = await self.client(functions.messages.ExportChatInviteRequest(peer=entity, title="Direct invite"))
+            link = res.link
+        self._link_cache[pid] = link
+        return link
+
+    async def _send_link(self, entity, user, template):
+        """Returns (sent, reason if not sent, stop sending links for this run)."""
+        try:
+            link = await self._invite_link_for(entity)
+        except errors.RPCError as e:
+            return False, f"can't create an invite link ({e.message})", True
+        values = {"name": user.first_name or "", "group": entity.title, "link": link}
+        text = re.sub(r"\{(name|group|link)\}", lambda m: values[m.group(1)], template or "{link}")
+        if link not in text:
+            text = f"{text}\n{link}"
+        try:
+            await self.client.send_message(user, text, link_preview=True)
+            return True, "", False
+        except errors.FloodWaitError as e:
+            return False, f"Telegram asks to wait {e.seconds}s for messages", True
+        except errors.RPCError as e:
+            code = (e.message or "").upper()
+            if code == "PEER_FLOOD":
+                self.log.emit("[!] Telegram limited messages from this account; stopped sending links.", "err")
+                return False, "Telegram limited messages from this account", True
+            return False, code or str(e), False
+
+    # ------------------------------------------------------------------ join requests
+    def load_join_requests(self, chat_id):
+        if self._authorized(quiet=True):
+            self._submit(self._load_join_requests(chat_id), quiet=True)
+        else:
+            self.join_requests.emit(chat_id, None)
+
+    def decide_join_requests(self, chat_id, user_ids, approve):
+        if self._authorized():
+            self._submit(self._decide(chat_id, user_ids, approve))
+
+    def decide_all_join_requests(self, chat_id, approve):
+        if self._authorized():
+            self._submit(self._decide_all(chat_id, approve))
+
+    async def _load_join_requests(self, chat_id):
+        try:
+            await self._load_join_requests_inner(chat_id)
+        except Exception:
+            self.join_requests.emit(chat_id, None)
+            raise
+
+    async def _load_join_requests_inner(self, chat_id):
+        entity = self._chats[chat_id]
+        users, rows = {}, []
+        offset_date, offset_user = None, types.InputUserEmpty()
+        while len(rows) < 2000:
+            res = await self.client(functions.messages.GetChatInviteImportersRequest(
+                peer=entity, offset_date=offset_date, offset_user=offset_user, limit=100, requested=True))
+            batch_users = {u.id: u for u in res.users}
+            users.update(batch_users)
+            for imp in res.importers:
+                u = batch_users.get(imp.user_id)
+                rows.append({
+                    "user_id": imp.user_id, "name": _display_name(u) if u else str(imp.user_id),
+                    "username": (u.username or "") if u else "", "date": _fmt_date(imp.date),
+                    "about": imp.about or "",
+                })
+            if len(res.importers) < 100:
+                break
+            last = res.importers[-1]
+            offset_date = last.date
+            offset_user = utils.get_input_user(users[last.user_id]) if last.user_id in users else types.InputUserEmpty()
+        self._req_users[chat_id] = users
+        self.join_requests.emit(chat_id, rows)
+        self.log.emit(f"{len(rows)} pending join requests in “{entity.title}”.", "info")
+
+    async def _decide(self, chat_id, user_ids, approve):
+        entity = self._chats[chat_id]
+        users = self._req_users.get(chat_id, {})
+        done = 0
+        for uid in user_ids:
+            u = users.get(uid)
+            if u is None:
+                continue
+            try:
+                await self.client(functions.messages.HideChatJoinRequestRequest(
+                    peer=entity, user_id=utils.get_input_user(u), approved=approve))
+                done += 1
+            except errors.FloodWaitError as e:
+                self.log.emit(f"Telegram asks to wait {e.seconds}s; stopped after {done}.", "warn")
+                break
+            except errors.RPCError as e:
+                self.log.emit(f"{_display_name(u)}: {e.message}", "warn")
+            await asyncio.sleep(0.4)
+        self.log.emit(f"{'Approved' if approve else 'Declined'} {done} join requests.", "ok")
+        await self._load_join_requests(chat_id)
+
+    async def _decide_all(self, chat_id, approve):
+        entity = self._chats[chat_id]
+        await self.client(functions.messages.HideAllChatJoinRequestsRequest(peer=entity, approved=approve))
+        self.log.emit(f"{'Approved' if approve else 'Declined'} all join requests in “{entity.title}”.", "ok")
+        await self._load_join_requests(chat_id)
+
+    # ------------------------------------------------------------------ invite links
+    def load_links(self, chat_id):
+        if self._authorized(quiet=True):
+            self._submit(self._load_links(chat_id), quiet=True)
+        else:
+            self.invite_links.emit(chat_id, None)
+
+    def create_link(self, chat_id, title, usage_limit, expire_days, request_needed):
+        if self._authorized():
+            self._submit(self._create_link(chat_id, title, usage_limit, expire_days, request_needed))
+
+    def revoke_link(self, chat_id, link):
+        if self._authorized():
+            self._submit(self._revoke_link(chat_id, link))
+
+    async def _load_links(self, chat_id):
+        try:
+            await self._load_links_inner(chat_id)
+        except Exception:
+            self.invite_links.emit(chat_id, None)
+            raise
+
+    async def _fetch_invites(self, entity):
+        """All invite links you made for this chat: active ones, then revoked ones."""
+        out = []
+        for revoked in (False, True):
+            offset_date, offset_link = None, None
+            while True:
+                res = await self.client(functions.messages.GetExportedChatInvitesRequest(
+                    peer=entity, admin_id=types.InputUserSelf(), limit=100, revoked=revoked,
+                    offset_date=offset_date, offset_link=offset_link))
+                invites = [i for i in res.invites if isinstance(i, types.ChatInviteExported)]
+                out.extend(invites)
+                if len(invites) < 100:
+                    break
+                offset_date, offset_link = invites[-1].date, invites[-1].link
+        return out
+
+    async def _load_links_inner(self, chat_id):
+        rows = [_invite_row(inv) for inv in await self._fetch_invites(self._chats[chat_id])]
+        self.invite_links.emit(chat_id, rows)
+
+    async def _create_link(self, chat_id, title, usage_limit, expire_days, request_needed):
+        entity = self._chats[chat_id]
+        expire = None
+        if expire_days:
+            expire = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=int(expire_days))
+        res = await self.client(functions.messages.ExportChatInviteRequest(
+            peer=entity, title=title or None, expire_date=expire,
+            usage_limit=None if (request_needed or not usage_limit) else int(usage_limit),
+            request_needed=bool(request_needed) or None,
+        ))
+        self.log.emit(f"Created invite link {res.link}", "ok")
+        await self._load_links(chat_id)
+
+    async def _revoke_link(self, chat_id, link):
+        entity = self._chats[chat_id]
+        # Revoking the primary link this way makes Telegram create a new primary link;
+        # the legacy_revoke_permanent flag would revoke ALL links, so it is not used.
+        await self.client(functions.messages.EditExportedChatInviteRequest(peer=entity, link=link, revoked=True))
+        self._link_cache.pop(chat_id, None)
+        self.log.emit(f"Revoked {link}", "ok")
+        await self._load_links(chat_id)
+
+    # ------------------------------------------------------------------ referrals
+    # A referral link is an ordinary invite link whose title starts with REF_PREFIX. Telegram keeps
+    # the list and the join counts, so nothing is lost if this computer's data folder is deleted.
+    def load_referrals(self, chat_id):
+        if self._authorized(quiet=True):
+            self._submit(self._load_referrals(chat_id), quiet=True)
+        else:
+            self.referrals.emit(chat_id, None)
+
+    def create_referrals(self, chat_id, names, approval):
+        if self._authorized():
+            self._submit(self._create_referrals(chat_id, names, approval))
+
+    def revoke_referral(self, chat_id, link):
+        if self._authorized():
+            self._submit(self._revoke_referral(chat_id, link))
+
+    def delete_referral(self, chat_id, link):
+        if self._authorized():
+            self._submit(self._delete_referral(chat_id, link))
+
+    def load_importers(self, chat_id, link):
+        if self._authorized(quiet=True):
+            self._submit(self._load_importers(chat_id, link), quiet=True)
+
+    async def _load_referrals(self, chat_id):
+        try:
+            entity = self._chats[chat_id]
+            rows = []
+            for inv in await self._fetch_invites(entity):
+                if (inv.title or "").startswith(REF_PREFIX):
+                    row = _invite_row(inv)
+                    row["name"] = inv.title[len(REF_PREFIX):].strip()
+                    rows.append(row)
+        except Exception:
+            self.referrals.emit(chat_id, None)
+            raise
+        self.referrals.emit(chat_id, rows)
+
+    async def _create_referrals(self, chat_id, names, approval):
+        entity = self._chats[chat_id]
+        taken = {(inv.title or "").lower() for inv in await self._fetch_invites(entity) if not inv.revoked}
+        made = 0
+        for n, name in enumerate(names):
+            title = REF_PREFIX + name.strip()[:REF_NAME_MAX]
+            if title.lower() in taken:
+                self.log.emit(f"{name}: already has a referral link, skipped.", "warn")
+                continue
+            for attempt in range(2):
+                try:
+                    res = await self.client(functions.messages.ExportChatInviteRequest(
+                        peer=entity, title=title, request_needed=bool(approval) or None))
+                    break
+                except errors.FloodWaitError as e:
+                    if attempt or e.seconds > 120:
+                        self.log.emit(f"Telegram asks to wait {_human_wait(e.seconds)} before making more links. "
+                                      f"Made {made} so far; add the rest later.", "warn")
+                        await self._load_referrals(chat_id)
+                        return
+                    self.log.emit(f"Telegram asks to wait {e.seconds} seconds…", "warn")
+                    await asyncio.sleep(e.seconds + 1)
+            made += 1
+            taken.add(title.lower())
+            self.log.emit(f"Referral link for {name}: {res.link}", "ok")
+            if n < len(names) - 1:
+                await asyncio.sleep(1.5)  # gentle pace when making many links
+        if len(names) > 1:
+            self.log.emit(f"Made {made} referral link(s).", "ok")
+        await self._load_referrals(chat_id)
+
+    async def _revoke_referral(self, chat_id, link):
+        await self.client(functions.messages.EditExportedChatInviteRequest(
+            peer=self._chats[chat_id], link=link, revoked=True))
+        self.log.emit(f"Revoked {link}", "ok")
+        await self._load_referrals(chat_id)
+
+    async def _delete_referral(self, chat_id, link):
+        await self.client(functions.messages.DeleteExportedChatInviteRequest(peer=self._chats[chat_id], link=link))
+        self.log.emit(f"Deleted {link}", "ok")
+        await self._load_referrals(chat_id)
+
+    async def _load_importers(self, chat_id, link):
+        try:
+            entity = self._chats[chat_id]
+            rows, offset_date, offset_user = [], None, types.InputUserEmpty()
+            while True:
+                res = await self.client(functions.messages.GetChatInviteImportersRequest(
+                    peer=entity, offset_date=offset_date, offset_user=offset_user, limit=100, link=link))
+                users = {u.id: u for u in res.users}
+                for imp in res.importers:
+                    u = users.get(imp.user_id)
+                    rows.append({"name": _display_name(u) if u else str(imp.user_id),
+                                 "username": (getattr(u, "username", None) or "") if u else "",
+                                 "date": _fmt_date(imp.date)})
+                if len(res.importers) < 100 or len(rows) >= res.count:
+                    break
+                last = res.importers[-1]
+                offset_date = last.date
+                offset_user = utils.get_input_user(users[last.user_id]) if last.user_id in users else types.InputUserEmpty()
+        except Exception:
+            self.importers.emit(link, None)
+            raise
+        self.importers.emit(link, rows)

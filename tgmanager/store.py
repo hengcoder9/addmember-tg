@@ -1,0 +1,94 @@
+"""Settings and per-account daily add counters, stored as JSON in data/."""
+import datetime
+import json
+import threading
+import time
+
+from .paths import SETTINGS_FILE, USAGE_FILE
+
+DEFAULTS = {
+    "api_id": "",
+    "api_hash": "",
+    "phone": "",
+    "accounts": [],             # your logged-in accounts: {session, id, name, username, phone}
+    "active_session": "account",  # session file (data/sessions/<name>.session) in use
+    "default_country": "+855",  # added to local numbers like 012 345 678 ("" = require +code)
+    "delay": 30,              # seconds between adds
+    "daily_limit": 40,        # adds + invite links per day, shared by all your accounts
+    "max_flood_wait": 900,    # if Telegram asks to wait longer than this, stop the run
+    "send_link_on_privacy": False,
+    "link_message": "Hi {name}! As agreed, here is the link to join {group}: {link}",
+}
+
+
+def _read(path, fallback):
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))  # tolerate a BOM from hand edits
+    except (OSError, ValueError):
+        return fallback
+
+
+def _write(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    for attempt in range(5):  # antivirus / backup tools can hold the file for a moment
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+
+
+class Settings:
+    def __init__(self):
+        self.data = dict(DEFAULTS)
+        saved = _read(SETTINGS_FILE, {})
+        if isinstance(saved, dict):
+            self.data.update({k: v for k, v in saved.items() if k in DEFAULTS})
+
+    def get(self, key):
+        return self.data.get(key, DEFAULTS.get(key))
+
+    def set(self, **values):
+        self.data.update(values)
+        _write(SETTINGS_FILE, self.data)
+
+
+class DailyUsage:
+    """Counts successful adds per account per calendar day (local time)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        data = _read(USAGE_FILE, {})
+        self._data = data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _today():
+        return datetime.date.today().isoformat()
+
+    def today(self, account):
+        with self._lock:
+            return int(self._data.get(str(account), {}).get(self._today(), 0))
+
+    def today_total(self):
+        """Adds + links today across every account on this computer (the daily cap is shared)."""
+        with self._lock:
+            day = self._today()
+            return sum(int(v.get(day, 0)) for v in self._data.values() if isinstance(v, dict))
+
+    def add(self, account, n=1):
+        with self._lock:
+            acc = self._data.setdefault(str(account), {})
+            today = self._today()
+            # keep only the last 14 days
+            for day in sorted(acc)[:-13]:
+                if day != today:
+                    acc.pop(day, None)
+            acc[today] = int(acc.get(today, 0)) + n
+            try:
+                _write(USAGE_FILE, self._data)
+            except OSError:
+                pass  # keep counting in memory; the next add writes the file again
+            return acc[today]
