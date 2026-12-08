@@ -17,10 +17,10 @@ Windows SmartScreen may warn that the app is unrecognized, because it isn't code
 |---|---|
 | **Members** | Import an Excel/CSV list of people who agreed to join → **Check list** shows each person's Telegram name and photo → **Start adding** adds them to your group one at a time, with a wait between adds and a daily cap. Live table (Ready / Done / Already member / Privacy / Link sent / Skipped / Failed), counters, progress bar, log, **Export results** to Excel. |
 | **Join Requests** | People who opened an "approval needed" invite link. Approve / decline selected, or all. |
-| **Invite Links** | Make one tracked link per place you share it (Facebook ad, TikTok, page post…). "Joined" shows how many people came from each link. Copy, revoke or delete, or **Post to my group…**: post the link with your own message in a group or channel you run, and pin it, or schedule it (once or daily for up to 30 days; Telegram sends it even when the app is closed). Optionally delete each post after 1–30 days. |
+| **Invite Links** | Make one tracked link per place you share it (Facebook ad, TikTok, page post…). "Joined" shows how many people came from each link. Copy, revoke or delete, or **Post to my group…**: post the link with your own message in a group or channel you run, and pin it, schedule it (once or daily for up to 30 days), or post it **every day** until you stop it (Telegram always has the next 7 days scheduled, so it posts even when the app is closed). Optionally delete each post after 1–30 days. |
 | **Referrals** | Give each helper or partner their own invite link. A leaderboard shows how many people each one brought, and who joined. Post a link to your group, export to Excel. |
 | **Account** | Log in with your Telegram account by QR code or phone number. Keep up to 3 of your own accounts and switch between them. |
-| **Settings** | Wait between adds, daily maximum, when to stop on a long Telegram wait, default country for local numbers, the invite-link message, auto-delete rules for your posts, the data folder, which app keys are in use, and **Check for updates**. |
+| **Settings** | Wait between adds, daily maximum, when to stop on a long Telegram wait, default country for local numbers, the invite-link message, daily posts and auto-delete rules for your posts, the data folder, which app keys are in use, and **Check for updates**. |
 
 What the app does **not** do, on purpose: copy members out of other people's groups, rotate several accounts,
 or choose people by online status. Telegram treats those as spam, and they get accounts banned.
@@ -106,7 +106,7 @@ tgmanager/ui/              PySide6 windows and tabs (theme.py = colours)
 
 ## Build the Windows installer
 
-Needs PyInstaller (`.venv\Scripts\python -m pip install pyinstaller`) and Inno Setup 6
+PyInstaller is included in `requirements.txt`. The build also needs Inno Setup 6
 (`winget install JRSoftware.InnoSetup`). Then:
 
 ```powershell

@@ -7,7 +7,7 @@ import datetime
 
 from PySide6.QtCore import QDateTime, Qt, QTime
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDateTimeEdit, QDialog, QHBoxLayout, QLabel,
-                               QPlainTextEdit, QPushButton, QRadioButton, QSpinBox, QVBoxLayout)
+                               QPlainTextEdit, QPushButton, QRadioButton, QSpinBox, QTimeEdit, QVBoxLayout)
 
 from ..store import DEFAULTS
 
@@ -29,11 +29,18 @@ def render_post(template, link, group):
     return text.replace("{group}", group or "our group").replace("{link}", link)
 
 
+def _muted(text):
+    lbl = QLabel(text)
+    lbl.setObjectName("muted")
+    lbl.setWordWrap(True)
+    return lbl
+
+
 class PostLinkDialog(QDialog):
     def __init__(self, parent, worker, settings, link, group, link_chat_id=None, link_name=""):
         super().__init__(parent)
         self.setWindowTitle("Post invite link to my group")
-        self.resize(600, 640)
+        self.resize(640, 760)
         self.worker = worker
         self.settings = settings
         self.link = link
@@ -89,9 +96,11 @@ class PostLinkDialog(QDialog):
         self.now = QRadioButton("Post now")
         self.later = QRadioButton("Schedule")
         self.now.setChecked(True)
+        self.daily = QRadioButton("Every day")
         grp = QButtonGroup(self)
         grp.addButton(self.now)
         grp.addButton(self.later)
+        grp.addButton(self.daily)
         self.when_at = QDateTimeEdit()
         self.when_at.setDisplayFormat("dd MMM yyyy  HH:mm")
         self.when_at.setCalendarPopup(True)
@@ -109,6 +118,26 @@ class PostLinkDialog(QDialog):
             when.addWidget(w)
         when.addStretch(1)
         lay.addLayout(when)
+        every = QHBoxLayout()
+        spacer = QLabel("When:")
+        spacer.setStyleSheet("color: transparent;")   # line up under the first row's options
+        every.addWidget(spacer)
+        every.addWidget(self.daily)
+        every.addWidget(QLabel("at"))
+        self.daily_at = QTimeEdit()
+        self.daily_at.setDisplayFormat("HH:mm")
+        hh, mm = (int(x) for x in (settings.get("post_time") or "09:00").split(":"))
+        self.daily_at.setTime(QTime(hh, mm))
+        every.addWidget(self.daily_at)
+        until = _muted("until you stop it in Settings → Daily posts")
+        until.setWordWrap(False)
+        every.addWidget(until)
+        every.addStretch(1)
+        lay.addLayout(every)
+        self.daily_note = _muted("Telegram always has the next 7 days scheduled, so posts go out even when this app "
+                                 "is closed. The app adds more days whenever it runs (at login and every 30 "
+                                 "minutes). Daily posts can't be pinned in advance.")
+        lay.addWidget(self.daily_note)
         self.when_note = QLabel("Telegram sends scheduled posts itself, even when this app is closed. You'll find "
                                 "them in the chat under “Scheduled messages”, where you can change or delete them. "
                                 "They can't be pinned in advance.")
@@ -160,6 +189,7 @@ class PostLinkDialog(QDialog):
         self.message.textChanged.connect(self._update)
         self.pin.toggled.connect(self._update)
         self.later.toggled.connect(self._update)
+        self.daily.toggled.connect(self._update)
         self.when_at.dateTimeChanged.connect(self._update)
         self.days.valueChanged.connect(self._update)
         self.auto_delete.toggled.connect(self._update)
@@ -170,10 +200,11 @@ class PostLinkDialog(QDialog):
         self._update()
 
     def done(self, result):
-        try:
-            self.worker.posted.disconnect(self._posted)
-        except (RuntimeError, TypeError):
-            pass
+        for signal, slot in ((self.worker.posted, self._posted), (self.worker.daily_done, self._daily_done)):
+            try:
+                signal.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
         super().done(result)
 
     def text(self):
@@ -182,15 +213,20 @@ class PostLinkDialog(QDialog):
     def _update(self, *_):
         self.preview.setText(self.text())
         later = self.later.isChecked()
+        daily = self.daily.isChecked()
         self.when_at.setEnabled(later)
         self.days.setEnabled(later)
         self.when_note.setVisible(later)
+        self.daily_at.setEnabled(daily)
+        self.daily_note.setVisible(daily)
         self.delete_days.setEnabled(self.auto_delete.isChecked())
         self.delete_note.setVisible(self.auto_delete.isChecked())
-        self.pin.setVisible(not later)            # scheduled posts can't be pinned in advance
-        self.notify.setVisible(not later)
+        self.pin.setVisible(not (later or daily))    # scheduled posts can't be pinned in advance
+        self.notify.setVisible(not (later or daily))
         self.notify.setEnabled(self.pin.isChecked())
-        if later:
+        if daily:
+            self.btn_post.setText("Start daily posts")
+        elif later:
             n = self.days.value()
             self.btn_post.setText("Schedule" if n == 1 else f"Schedule {n} posts")
         else:
@@ -203,6 +239,9 @@ class PostLinkDialog(QDialog):
             return
         self.settings.set(post_message=self.message.toPlainText().strip() or DEFAULTS["post_message"],
                           post_pin=self.pin.isChecked(), post_notify=self.notify.isChecked())
+        if self.daily.isChecked():
+            self._start_daily(chat_id)
+            return
         schedule = None
         if self.later.isChecked():
             start = self.when_at.dateTime().toPython()
@@ -230,6 +269,54 @@ class PostLinkDialog(QDialog):
             if self.auto_delete.isChecked():
                 self._add_delete_rule()
         else:
+            self._update()
+
+    # ------------------------------------------------------------------ every day
+    def _start_daily(self, chat_id):
+        me = getattr(self.worker, "me", None)
+        if me is None:
+            return
+        hhmm = self.daily_at.time().toString("HH:mm")
+        delete_days = self.delete_days.value() if self.auto_delete.isChecked() else 0
+        self.settings.set(post_time=hhmm, post_delete_days=delete_days)
+        title = next((c["title"] for c in (self.worker.chat_list or []) if c["id"] == chat_id), "the group")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        rule = {"id": f"daily:{chat_id}:{self.link}:{int(now.timestamp())}", "account_id": me.id,
+                "chat_id": chat_id, "chat_title": title, "link": self.link, "text": self.text(), "time": hhmm,
+                "scheduled_until": "", "delete_days": delete_days,
+                "created": (now - datetime.timedelta(minutes=2)).isoformat()}
+        self.settings.set(daily_posts=list(self.settings.get("daily_posts") or []) + [rule])
+        self._daily_id = rule["id"]
+        self.posting = True
+        self._update()
+        self.status.setStyleSheet("")
+        self.status.setText("Scheduling the next 7 days…")
+        self.worker.daily_done.connect(self._daily_done)
+        self.worker.run_daily([rule])
+
+    def _daily_done(self, updates, count, problem):
+        if self._daily_id not in updates and not problem:
+            return    # a top-up for other daily posts
+        try:
+            self.worker.daily_done.disconnect(self._daily_done)
+        except (RuntimeError, TypeError):
+            pass
+        self.posting = False
+        if self._daily_id in updates:
+            until = datetime.datetime.fromisoformat(updates[self._daily_id]).astimezone()
+            text = (f"Daily posts started: every day at {self.daily_at.time().toString('HH:mm')}. Telegram has "
+                    f"{count} post(s) scheduled up to {until.strftime('%d %b')}, and the app keeps adding more.")
+            if self.auto_delete.isChecked():
+                text += f" Each post is deleted after {self.delete_days.value()} day(s)."
+            self.status.setStyleSheet("color: #34d399;")
+            self.status.setText(text)
+            self.btn_post.hide()
+            self.btn_cancel.setText("Close")
+        else:   # nothing scheduled: undo the rule so it doesn't linger
+            self.settings.set(daily_posts=[r for r in (self.settings.get("daily_posts") or [])
+                                           if r["id"] != self._daily_id])
+            self.status.setStyleSheet("color: #fca5a5;")
+            self.status.setText(f"Couldn't start daily posts: {problem}.")
             self._update()
 
     def _add_delete_rule(self):

@@ -77,6 +77,22 @@ def _invite_row(inv):
     }
 
 
+DAILY_AHEAD_DAYS = 7   # daily posts: keep this many days scheduled in Telegram (it sends them even if the app is off)
+
+
+def daily_times(hhmm, after, until):
+    """Every day at hhmm (local time on this computer) strictly after `after` and up to `until` (aware datetimes)."""
+    hour, minute = (int(x) for x in hhmm.split(":"))
+    local = after.astimezone()
+    t = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    out = []
+    while t <= until:
+        if t > after:
+            out.append(t)
+        t = (t + datetime.timedelta(days=1)).replace(hour=hour, minute=minute)
+    return out
+
+
 def _session_file(name):
     return SESSIONS_DIR / f"{name}.session"
 
@@ -139,6 +155,7 @@ class Worker(QObject):
     notice = Signal(str, str)            # title, text (shown as a message box)
     posted = Signal(bool, str)           # posting an invite link to your group: ok, what happened
     cleanup_done = Signal(list, int)     # auto-delete: ids of rules that are finished, posts deleted this pass
+    daily_done = Signal(dict, int, str)  # daily posts: {rule id: scheduled_until ISO}, posts scheduled, problem
 
     def __init__(self, settings, usage):
         super().__init__()
@@ -1243,6 +1260,69 @@ class Worker(QObject):
             self._link_cache.pop(chat_id, None)
             await self._load_links(chat_id)
         self.log.emit(f"Deleted {link}", "ok")
+
+    # ------------------------------------------------------------------ daily posts
+    # A daily post is kept as Telegram scheduled messages for the next DAILY_AHEAD_DAYS days; the app tops them
+    # up whenever it runs, so posting carries on for a week even when the app or computer is off.
+    def run_daily(self, rules):
+        """rules: [{id, account_id, chat_id, link, text, time "HH:MM", scheduled_until ISO or ""}]."""
+        if rules and self._authorized(quiet=True):
+            self._submit(self._run_daily([dict(r) for r in rules]), quiet=True)
+
+    async def _run_daily(self, rules):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        horizon = now + datetime.timedelta(days=DAILY_AHEAD_DAYS)
+        updates, total, problem = {}, 0, ""
+        for r in rules:
+            if self.me is None or r.get("account_id") != self.me.id:
+                continue
+            entity = self._chats.get(r["chat_id"])
+            if entity is None:
+                continue
+            start = now + datetime.timedelta(minutes=2)          # Telegram wants scheduled times in the future
+            if r.get("scheduled_until"):
+                start = max(start, datetime.datetime.fromisoformat(r["scheduled_until"]))
+            made_until = None
+            for when in daily_times(r["time"], start, horizon):
+                try:
+                    await self.client.send_message(entity, r["text"], link_preview=True, schedule=when)
+                except errors.ScheduleTooMuchError:
+                    problem = f"{entity.title} already has 100 scheduled messages, Telegram's maximum"
+                except (errors.ChatWriteForbiddenError, errors.ChatAdminRequiredError,
+                        errors.UserBannedInChannelError, errors.ChannelPrivateError):
+                    problem = f"you aren't allowed to post in {entity.title} any more"
+                except errors.FloodWaitError as e:
+                    problem = f"Telegram asks to wait {_human_wait(e.seconds)} before scheduling more"
+                except errors.RPCError as e:
+                    problem = f"Telegram refused a post for {entity.title}: {e.message or e}"
+                if problem:
+                    break
+                made_until = when
+                total += 1
+                await asyncio.sleep(0.5)
+            if made_until is not None:
+                updates[r["id"]] = made_until.astimezone(datetime.timezone.utc).isoformat()
+            if problem:
+                self.log.emit(f"Daily post: {problem}.", "warn")
+                break
+        if total:
+            self.log.emit(f"Daily posts: scheduled {total} more post(s) in Telegram.", "ok")
+        self.daily_done.emit(updates, total, problem)
+
+    def cancel_scheduled(self, chat_id, link):
+        """Remove posts of this link still waiting in the chat's Telegram "Scheduled messages"."""
+        if self._authorized(quiet=True):
+            self._submit(self._cancel_scheduled(chat_id, link), quiet=True)
+
+    async def _cancel_scheduled(self, chat_id, link):
+        entity = self._chats.get(chat_id)
+        if entity is None:
+            return
+        res = await self.client(functions.messages.GetScheduledHistoryRequest(peer=entity, hash=0))
+        ids = [m.id for m in getattr(res, "messages", []) if link in (getattr(m, "message", "") or "")]
+        if ids:
+            await self.client(functions.messages.DeleteScheduledMessagesRequest(peer=entity, id=ids))
+        self.log.emit(f"Cancelled {len(ids)} scheduled post(s) of {link} in {entity.title}.", "ok")
 
     # ------------------------------------------------------------------ auto-delete old posts
     # Telegram can schedule a post but not its deletion, so the app deletes them itself: your own messages in

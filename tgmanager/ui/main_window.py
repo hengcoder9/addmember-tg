@@ -108,6 +108,7 @@ class MainWindow(QMainWindow):
         worker.notice.connect(lambda t, m: QMessageBox.information(self, t, m))
         # auto-delete old invite-link posts: after login, then every 30 minutes while the app is open
         worker.cleanup_done.connect(self._cleanup_done)
+        worker.daily_done.connect(self._daily_done)
         self._cleanup_timer = QTimer(self)
         self._cleanup_timer.setInterval(30 * 60 * 1000)
         self._cleanup_timer.timeout.connect(self.run_cleanup)
@@ -130,9 +131,35 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(5000, self.run_cleanup)   # the chats are known now
 
     def run_cleanup(self):
+        """Background upkeep: top up daily posts in Telegram, and delete old posts with auto-delete."""
+        daily = self.settings.get("daily_posts") or []
+        if daily:
+            self.worker.run_daily(daily)
         rules = self.settings.get("auto_delete") or []
         if rules:
             self.worker.run_cleanup(rules)
+
+    def _daily_done(self, updates, _count, _problem):
+        if not updates:
+            return
+        daily = [dict(r) for r in (self.settings.get("daily_posts") or [])]
+        auto = [dict(r) for r in (self.settings.get("auto_delete") or [])]
+        for r in daily:
+            if r["id"] not in updates:
+                continue
+            r["scheduled_until"] = updates[r["id"]]
+            if r.get("delete_days"):
+                # one auto-delete rule per daily post, stretched to its newest scheduled post
+                rid = "del:" + r["id"]
+                rule = next((a for a in auto if a["id"] == rid), None)
+                if rule is None:
+                    rule = {"id": rid, "account_id": r["account_id"], "chat_id": r["chat_id"],
+                            "chat_title": r["chat_title"], "link": r["link"], "days": r["delete_days"],
+                            "created": r["created"]}
+                    auto.append(rule)
+                rule["last_post"] = r["scheduled_until"]
+        self.settings.set(daily_posts=daily, auto_delete=auto)
+        self.settings_tab.load_rules()
 
     def _cleanup_done(self, finished, _deleted):
         if finished:

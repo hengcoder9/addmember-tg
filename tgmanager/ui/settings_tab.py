@@ -146,6 +146,23 @@ class SettingsTab(QWidget):
         lay.addLayout(msg_row)
         inner.addWidget(card)
 
+        # --- daily posts
+        card, lay = _card("Daily posts",
+                          "Invite links you post “Every day” with Post to my group. Telegram keeps the next 7 days "
+                          "scheduled and sends them even when this app is closed; the app adds more days whenever it "
+                          "runs. Stop one to end it and cancel its posts still waiting in Telegram.")
+        self.daily = QListWidget()
+        self.daily.setFixedHeight(90)
+        lay.addWidget(self.daily)
+        daily_row = QHBoxLayout()
+        self.daily_empty = _label("", "muted")
+        daily_row.addWidget(self.daily_empty, 1)
+        self.btn_stop_daily = QPushButton("Stop daily post")
+        self.btn_stop_daily.setObjectName("danger")
+        daily_row.addWidget(self.btn_stop_daily)
+        lay.addLayout(daily_row)
+        inner.addWidget(card)
+
         # --- auto-delete posts
         card, lay = _card("Auto-delete posts",
                           "Invite-link posts you made with “Delete each post after” in Post to my group. This app "
@@ -220,6 +237,8 @@ class SettingsTab(QWidget):
         self.btn_download.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(RELEASES_URL)))
         self._update_result.connect(self._show_update_result)
         self.btn_stop_rule.clicked.connect(self._stop_rule)
+        self.btn_stop_daily.clicked.connect(self._stop_daily)
+        self.daily.currentRowChanged.connect(lambda *_: self._rule_buttons())
         self.btn_check_rules.clicked.connect(lambda: self.worker.run_cleanup(self.settings.get("auto_delete") or []))
         self.rules.currentRowChanged.connect(lambda *_: self._rule_buttons())
         worker.job_state.connect(lambda *_: self._update_enabled())
@@ -246,6 +265,18 @@ class SettingsTab(QWidget):
         self._update_enabled()
 
     def load_rules(self):
+        daily = self.settings.get("daily_posts") or []
+        self.daily.clear()
+        for r in daily:
+            until = (datetime.datetime.fromisoformat(r["scheduled_until"]).astimezone().strftime("%d %b")
+                     if r.get("scheduled_until") else "—")
+            extra = f"  ·  delete after {r['delete_days']} day(s)" if r.get("delete_days") else ""
+            item = QListWidgetItem(f"{r['chat_title']}  ·  {r['link']}  ·  every day at {r['time']}"
+                                   f"  ·  scheduled up to {until}{extra}")
+            item.setData(Qt.UserRole, r["id"])
+            self.daily.addItem(item)
+        self.daily_empty.setText("No daily posts." if not daily else
+                                 f"{len(daily)} daily post{'s' if len(daily) > 1 else ''}. Select one to stop it.")
         rules = self.settings.get("auto_delete") or []
         self.rules.clear()
         for r in rules:
@@ -261,6 +292,7 @@ class SettingsTab(QWidget):
         self._rule_buttons()
 
     def _rule_buttons(self):
+        self.btn_stop_daily.setEnabled(self.daily.currentItem() is not None)
         self.btn_stop_rule.setEnabled(self.rules.currentItem() is not None)
         self.btn_check_rules.setEnabled(self.rules.count() > 0)
 
@@ -274,6 +306,29 @@ class SettingsTab(QWidget):
             return
         rid = item.data(Qt.UserRole)
         self.settings.set(auto_delete=[r for r in (self.settings.get("auto_delete") or []) if r["id"] != rid])
+        self.load_rules()
+
+    def _stop_daily(self):
+        item = self.daily.currentItem()
+        if item is None:
+            return
+        rid = item.data(Qt.UserRole)
+        rule = next((r for r in (self.settings.get("daily_posts") or []) if r["id"] == rid), None)
+        if rule is None:
+            return
+        if QMessageBox.question(self, "Stop daily post",
+                                f"Stop posting {rule['link']} in {rule['chat_title']} every day?\n\nIts posts still "
+                                "waiting in Telegram's Scheduled messages are cancelled too. Posts already made stay "
+                                "(or are deleted later, if auto-delete is on).") != QMessageBox.Yes:
+            return
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        auto = [dict(a) for a in (self.settings.get("auto_delete") or [])]
+        for a in auto:
+            if a["id"] == "del:" + rid:
+                a["last_post"] = now            # nothing more will be posted: the rule ends after the last one
+        self.settings.set(daily_posts=[r for r in (self.settings.get("daily_posts") or []) if r["id"] != rid],
+                          auto_delete=auto)
+        self.worker.cancel_scheduled(rule["chat_id"], rule["link"])
         self.load_rules()
 
     def _keys_text(self):

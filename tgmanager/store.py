@@ -22,6 +22,9 @@ DEFAULTS = {
     "post_pin": True,
     "post_notify": False,
     "post_delete_days": 0,      # 0 = keep posts; otherwise delete each post after this many days
+    "post_time": "09:00",       # last time of day picked for daily posts
+    "daily_posts": [],          # every-day posts: {id, account_id, chat_id, chat_title, link, text, time,
+                                #                   scheduled_until, delete_days, created}
     "auto_delete": [],          # rules for that: {id, account_id, chat_id, chat_title, link, days, created, last_post}
 }
 
