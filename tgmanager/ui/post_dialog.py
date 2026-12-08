@@ -33,7 +33,7 @@ class PostLinkDialog(QDialog):
     def __init__(self, parent, worker, settings, link, group, link_chat_id=None, link_name=""):
         super().__init__(parent)
         self.setWindowTitle("Post invite link to my group")
-        self.resize(600, 560)
+        self.resize(600, 640)
         self.worker = worker
         self.settings = settings
         self.link = link
@@ -123,6 +123,26 @@ class PostLinkDialog(QDialog):
         lay.addWidget(self.pin)
         lay.addWidget(self.notify)
 
+        # --- auto-delete
+        dele = QHBoxLayout()
+        self.auto_delete = QCheckBox("Delete each post after")
+        self.delete_days = QSpinBox()
+        self.delete_days.setRange(1, 30)
+        self.delete_days.setSuffix(" day(s)")
+        saved = int(settings.get("post_delete_days") or 0)
+        self.auto_delete.setChecked(saved > 0)
+        self.delete_days.setValue(saved or 1)
+        dele.addWidget(self.auto_delete)
+        dele.addWidget(self.delete_days)
+        dele.addStretch(1)
+        lay.addLayout(dele)
+        self.delete_note = QLabel("This app deletes them: it checks when you log in and every 30 minutes while it's "
+                                  "open, so a post may stay a little longer if the app is closed. See or stop it in "
+                                  "Settings → Auto-delete posts.")
+        self.delete_note.setObjectName("muted")
+        self.delete_note.setWordWrap(True)
+        lay.addWidget(self.delete_note)
+
         self.status = QLabel("")
         self.status.setWordWrap(True)
         lay.addWidget(self.status)
@@ -142,6 +162,7 @@ class PostLinkDialog(QDialog):
         self.later.toggled.connect(self._update)
         self.when_at.dateTimeChanged.connect(self._update)
         self.days.valueChanged.connect(self._update)
+        self.auto_delete.toggled.connect(self._update)
         self.target.currentIndexChanged.connect(self._update)
         self.btn_cancel.clicked.connect(self.reject)
         self.btn_post.clicked.connect(self.post)
@@ -164,6 +185,8 @@ class PostLinkDialog(QDialog):
         self.when_at.setEnabled(later)
         self.days.setEnabled(later)
         self.when_note.setVisible(later)
+        self.delete_days.setEnabled(self.auto_delete.isChecked())
+        self.delete_note.setVisible(self.auto_delete.isChecked())
         self.pin.setVisible(not later)            # scheduled posts can't be pinned in advance
         self.notify.setVisible(not later)
         self.notify.setEnabled(self.pin.isChecked())
@@ -188,6 +211,8 @@ class PostLinkDialog(QDialog):
                 self.status.setText("Pick a time at least a minute from now.")
                 return
             schedule = schedule_times(start, self.days.value())
+        self.settings.set(post_delete_days=self.delete_days.value() if self.auto_delete.isChecked() else 0)
+        self._sent = (chat_id, schedule)
         self.posting = True
         self._update()
         self.status.setStyleSheet("")
@@ -202,5 +227,24 @@ class PostLinkDialog(QDialog):
         if ok:   # posted once: no second click by accident
             self.btn_post.hide()
             self.btn_cancel.setText("Close")
+            if self.auto_delete.isChecked():
+                self._add_delete_rule()
         else:
             self._update()
+
+    def _add_delete_rule(self):
+        """Remember to delete this link's posts in that chat after the chosen days (see Worker.run_cleanup)."""
+        chat_id, schedule = self._sent
+        me = getattr(self.worker, "me", None)
+        if me is None:
+            return
+        utc = datetime.timezone.utc
+        now = datetime.datetime.now(utc)
+        last = max(schedule).astimezone(utc) if schedule else now
+        title = next((c["title"] for c in (self.worker.chat_list or []) if c["id"] == chat_id), "the group")
+        rule = {"id": f"{chat_id}:{self.link}:{int(now.timestamp())}", "account_id": me.id, "chat_id": chat_id,
+                "chat_title": title, "link": self.link, "days": self.delete_days.value(),
+                "created": (now - datetime.timedelta(minutes=2)).isoformat(), "last_post": last.isoformat()}
+        self.settings.set(auto_delete=list(self.settings.get("auto_delete") or []) + [rule])
+        days = self.delete_days.value()
+        self.status.setText(self.status.text() + f" Each post will be deleted after {days} day{'s' if days > 1 else ''}.")

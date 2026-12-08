@@ -2,14 +2,15 @@
 
 The adding options are the same ones shown on the Members tab: changing them here changes them there.
 """
+import datetime
 import json
 import threading
 import urllib.request
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
-                               QScrollArea, QSpinBox, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+                               QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from .. import __version__
 from ..appkeys import API_HASH, API_ID
@@ -145,6 +146,25 @@ class SettingsTab(QWidget):
         lay.addLayout(msg_row)
         inner.addWidget(card)
 
+        # --- auto-delete posts
+        card, lay = _card("Auto-delete posts",
+                          "Invite-link posts you made with “Delete each post after” in Post to my group. This app "
+                          "deletes them when they're older than the days you chose: it checks when you log in and "
+                          "every 30 minutes while it's open. A rule ends by itself after its last post is deleted.")
+        self.rules = QListWidget()
+        self.rules.setFixedHeight(110)
+        lay.addWidget(self.rules)
+        rule_row = QHBoxLayout()
+        self.rules_empty = _label("", "muted")
+        rule_row.addWidget(self.rules_empty, 1)
+        self.btn_check_rules = QPushButton("Check now")
+        self.btn_stop_rule = QPushButton("Stop auto-delete")
+        self.btn_stop_rule.setObjectName("danger")
+        rule_row.addWidget(self.btn_check_rules)
+        rule_row.addWidget(self.btn_stop_rule)
+        lay.addLayout(rule_row)
+        inner.addWidget(card)
+
         # --- data folder
         card, lay = _card("Data on this computer",
                           "Settings, logins and daily counters are kept in this folder. Don't share its "
@@ -199,6 +219,9 @@ class SettingsTab(QWidget):
         self.btn_update.clicked.connect(self.check_updates)
         self.btn_download.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(RELEASES_URL)))
         self._update_result.connect(self._show_update_result)
+        self.btn_stop_rule.clicked.connect(self._stop_rule)
+        self.btn_check_rules.clicked.connect(lambda: self.worker.run_cleanup(self.settings.get("auto_delete") or []))
+        self.rules.currentRowChanged.connect(lambda *_: self._rule_buttons())
         worker.job_state.connect(lambda *_: self._update_enabled())
         self.reload()
 
@@ -218,8 +241,40 @@ class SettingsTab(QWidget):
         if not self.message.hasFocus():
             self.message.setPlainText(self.settings.get("link_message"))
         self.keys.setText(self._keys_text())
+        self.load_rules()
         self._loading = False
         self._update_enabled()
+
+    def load_rules(self):
+        rules = self.settings.get("auto_delete") or []
+        self.rules.clear()
+        for r in rules:
+            last = datetime.datetime.fromisoformat(r["last_post"]).astimezone()
+            ends = last + datetime.timedelta(days=int(r["days"]))
+            days = int(r["days"])
+            item = QListWidgetItem(f"{r['chat_title']}  ·  {r['link']}  ·  delete after {days} day{'s' if days > 1 else ''}"
+                                   f"  ·  until {ends.strftime('%d %b %Y %H:%M')}")
+            item.setData(Qt.UserRole, r["id"])
+            self.rules.addItem(item)
+        self.rules_empty.setText("No auto-delete rules." if not rules else
+                                 f"{len(rules)} rule{'s' if len(rules) > 1 else ''}. Select one to stop it.")
+        self._rule_buttons()
+
+    def _rule_buttons(self):
+        self.btn_stop_rule.setEnabled(self.rules.currentItem() is not None)
+        self.btn_check_rules.setEnabled(self.rules.count() > 0)
+
+    def _stop_rule(self):
+        item = self.rules.currentItem()
+        if item is None:
+            return
+        if QMessageBox.question(self, "Stop auto-delete",
+                                "Stop deleting these posts? Posts already made stay in the chat until you delete "
+                                "them yourself.") != QMessageBox.Yes:
+            return
+        rid = item.data(Qt.UserRole)
+        self.settings.set(auto_delete=[r for r in (self.settings.get("auto_delete") or []) if r["id"] != rid])
+        self.load_rules()
 
     def _keys_text(self):
         sid = str(self.settings.get("api_id") or "").strip()

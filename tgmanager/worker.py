@@ -138,6 +138,7 @@ class Worker(QObject):
     importers = Signal(str, object)      # link, people who joined with it (None = failed to load)
     notice = Signal(str, str)            # title, text (shown as a message box)
     posted = Signal(bool, str)           # posting an invite link to your group: ok, what happened
+    cleanup_done = Signal(list, int)     # auto-delete: ids of rules that are finished, posts deleted this pass
 
     def __init__(self, settings, usage):
         super().__init__()
@@ -1242,6 +1243,52 @@ class Worker(QObject):
             self._link_cache.pop(chat_id, None)
             await self._load_links(chat_id)
         self.log.emit(f"Deleted {link}", "ok")
+
+    # ------------------------------------------------------------------ auto-delete old posts
+    # Telegram can schedule a post but not its deletion, so the app deletes them itself: your own messages in
+    # that chat that contain the link and are older than the rule's days. It needs the app to be open.
+    CLEANUP_SCAN = 3000   # most messages looked at per rule and pass
+
+    def run_cleanup(self, rules):
+        """rules: [{id, account_id, chat_id, link, days, created, last_post}] (times as ISO strings, UTC)."""
+        if rules and self._authorized(quiet=True) and not self.busy():
+            self._submit(self._run_cleanup([dict(r) for r in rules]), quiet=True)
+
+    async def _run_cleanup(self, rules):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        finished, total = [], 0
+        for r in rules:
+            if self.me is None or r.get("account_id") != self.me.id:
+                continue                                   # belongs to another of your accounts
+            entity = self._chats.get(r["chat_id"])
+            days = datetime.timedelta(days=int(r["days"]))
+            created = datetime.datetime.fromisoformat(r["created"])
+            last_post = datetime.datetime.fromisoformat(r["last_post"])
+            if entity is None:
+                if now > last_post + days + datetime.timedelta(days=7):
+                    finished.append(r["id"])               # the chat is gone for good: drop the rule
+                continue
+            cutoff = now - days
+            ids = []
+            if cutoff > created:
+                try:
+                    async for m in self.client.iter_messages(entity, offset_date=cutoff, limit=self.CLEANUP_SCAN):
+                        if m.date < created:
+                            break                          # older than the rule: not ours to touch
+                        if m.out and r["link"] in (m.message or ""):
+                            ids.append(m.id)
+                    if ids:
+                        await self.client.delete_messages(entity, ids, revoke=True)
+                except errors.RPCError as e:
+                    self.log.emit(f"Auto-delete in {getattr(entity, 'title', 'a chat')}: {e.message or e}", "warn")
+                    continue
+            if ids:
+                total += len(ids)
+                self.log.emit(f"Auto-delete: removed {len(ids)} post(s) older than {r['days']} day(s) "
+                              f"in {getattr(entity, 'title', 'the chat')}.", "ok")
+            if now > last_post + days + datetime.timedelta(hours=1):
+                finished.append(r["id"])                   # its last post is past its deletion time
+        self.cleanup_done.emit(finished, total)
 
     # ------------------------------------------------------------------ referrals
     # A referral link is an ordinary invite link whose title starts with REF_PREFIX. Telegram keeps

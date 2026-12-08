@@ -1,7 +1,7 @@
 """Main window: header, tabs and the shared log panel."""
 import datetime
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
                                QSplitter, QTabWidget, QTextEdit, QToolButton, QVBoxLayout, QWidget)
@@ -19,6 +19,7 @@ class MainWindow(QMainWindow):
     def __init__(self, worker, settings, usage):
         super().__init__()
         self.worker = worker
+        self.settings = settings
         self.setWindowTitle("TG Member Manager")
         self.resize(1180, 860)
 
@@ -105,6 +106,12 @@ class MainWindow(QMainWindow):
         worker.auth_state.connect(self.on_auth_state)
         self._last_state = None
         worker.notice.connect(lambda t, m: QMessageBox.information(self, t, m))
+        # auto-delete old invite-link posts: after login, then every 30 minutes while the app is open
+        worker.cleanup_done.connect(self._cleanup_done)
+        self._cleanup_timer = QTimer(self)
+        self._cleanup_timer.setInterval(30 * 60 * 1000)
+        self._cleanup_timer.timeout.connect(self.run_cleanup)
+        self._cleanup_timer.start()
 
         self.account.try_resume()
         self.append_log("Ready. Log in on the Account tab, then import a list of people who agreed to join.", "info")
@@ -119,6 +126,19 @@ class MainWindow(QMainWindow):
         logged_in = self.worker.me is not None
         for combo in (self.members.chat, self.requests.chat, self.links.chat, self.referrals.chat):
             combo.fill(chats, logged_in)
+        if logged_in:
+            QTimer.singleShot(5000, self.run_cleanup)   # the chats are known now
+
+    def run_cleanup(self):
+        rules = self.settings.get("auto_delete") or []
+        if rules:
+            self.worker.run_cleanup(rules)
+
+    def _cleanup_done(self, finished, _deleted):
+        if finished:
+            done = set(finished)
+            self.settings.set(auto_delete=[r for r in (self.settings.get("auto_delete") or []) if r["id"] not in done])
+        self.settings_tab.load_rules()
 
     # ------------------------------------------------------------------ account chip
     def _set_chip(self, pixmap, text):

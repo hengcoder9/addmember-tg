@@ -21,6 +21,8 @@ DEFAULTS = {
     "post_message": "Join {group} on Telegram 👉 {link}",   # posted in your own group/channel
     "post_pin": True,
     "post_notify": False,
+    "post_delete_days": 0,      # 0 = keep posts; otherwise delete each post after this many days
+    "auto_delete": [],          # rules for that: {id, account_id, chat_id, chat_title, link, days, created, last_post}
 }
 
 
