@@ -15,6 +15,7 @@ class GroupMembersTab(QWidget):
         self.worker = worker
         self.rows = []
         self.total = 0
+        self.is_channel = False
         self.shown = []
         self.loaded_for = None  # chat id whose data is on screen (or loading)
 
@@ -112,7 +113,7 @@ class GroupMembersTab(QWidget):
             self.loaded_for = None  # retry next time
             self._clear("Couldn't load the members (see the log). Press Refresh to try again.")
             return
-        self.rows, self.total = data["rows"], data["total"]
+        self.rows, self.total, self.is_channel = data["rows"], data["total"], data.get("channel", False)
         self._render()
 
     def _visible_rows(self):
@@ -142,7 +143,9 @@ class GroupMembersTab(QWidget):
         deleted = sum(r["deleted"] for r in self.rows)
         parts = [f"{len(self.rows):,} members"]
         if self.total > len(self.rows):
-            parts[0] = f"{len(self.rows):,} of {self.total:,} members (Telegram listed only part of this group)"
+            why = ("Telegram lists at most 200 subscribers of a channel" if self.is_channel
+                   else "Telegram listed only part of this group")
+            parts[0] = f"{len(self.rows):,} of {self.total:,} members ({why})"
         if bots:
             parts.append(f"{bots} bot{'s' * (bots != 1)}")
         if deleted:

@@ -1505,6 +1505,21 @@ class Worker(QObject):
         else:
             self.group_members.emit(chat_id, None)
 
+    async def _member_count(self, entity):
+        """The chat's current member count from its full info (0 if Telegram won't say)."""
+        try:
+            if isinstance(entity, types.Channel):
+                full = await self.client(functions.channels.GetFullChannelRequest(entity))
+            else:
+                full = await self.client(functions.messages.GetFullChatRequest(entity.id))
+            fc = full.full_chat
+            n = getattr(fc, "participants_count", None)
+            if n is None and getattr(fc, "participants", None) is not None:
+                n = len(getattr(fc.participants, "participants", []) or [])
+            return n or 0
+        except Exception:
+            return 0
+
     async def _load_members(self, chat_id):
         try:
             entity = self._chats[chat_id]
@@ -1516,14 +1531,19 @@ class Worker(QObject):
                 rows.append(_member_row(user))
                 if len(rows) % 1000 == 0:
                     self.log.emit(f"Loaded {len(rows):,} members of “{entity.title}”…", "info")
-            total = max(it.total or 0, len(rows))
+            # For channels Telegram reports the listed count (at most 200) as the total, so also ask for the
+            # chat's real member count.
+            total = max(it.total or 0, len(rows), getattr(entity, "participants_count", None) or 0,
+                        await self._member_count(entity))
         except Exception:
             self.group_members.emit(chat_id, None)
             raise
         rows.sort(key=lambda r: ({"Owner": 0, "Admin": 1}.get(r["role"], 2), r["name"].lower()))
-        self.group_members.emit(chat_id, {"rows": rows, "total": total})
+        channel = bool(getattr(entity, "broadcast", False))
+        self.group_members.emit(chat_id, {"rows": rows, "total": total, "channel": channel})
         if len(rows) < total:
-            self.log.emit(f"Loaded {len(rows):,} of {total:,} members of “{entity.title}”. Telegram only lists "
-                          f"part of very large groups and channels.", "warn")
+            why = ("Telegram lists at most 200 subscribers of a channel." if channel
+                   else "Telegram only lists part of very large groups.")
+            self.log.emit(f"Loaded {len(rows):,} of {total:,} members of “{entity.title}”. {why}", "warn")
         else:
             self.log.emit(f"Loaded {len(rows):,} members of “{entity.title}”.", "info")
