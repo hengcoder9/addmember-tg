@@ -11,6 +11,7 @@ from .links_tab import LinksTab
 from .members_tab import MembersTab
 from .referrals_tab import ReferralsTab
 from .requests_tab import RequestsTab
+from .settings_tab import SettingsTab
 from .widgets import account_avatar, avatar_pixmap, log_html
 
 
@@ -61,11 +62,13 @@ class MainWindow(QMainWindow):
         self.requests = RequestsTab(worker)
         self.links = LinksTab(worker)
         self.referrals = ReferralsTab(worker)
+        self.settings_tab = SettingsTab(worker, settings, self.members)
         self.tabs.addTab(self.members, "Members")
         self.tabs.addTab(self.requests, "Join Requests")
         self.tabs.addTab(self.links, "Invite Links")
         self.tabs.addTab(self.referrals, "Referrals")
         self.tabs.addTab(self.account, "Account")
+        self.tabs.addTab(self.settings_tab, "Settings")
 
         # --- log
         logbox = QWidget()

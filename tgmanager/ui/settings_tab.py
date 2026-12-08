@@ -1,0 +1,302 @@
+"""Settings tab: adding pace and limits, local numbers, invite message, data folder, app keys, version.
+
+The adding options are the same ones shown on the Members tab: changing them here changes them there.
+"""
+import json
+import threading
+import urllib.request
+
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
+                               QScrollArea, QSpinBox, QVBoxLayout, QWidget)
+
+from .. import __version__
+from ..appkeys import API_HASH, API_ID
+from ..paths import DATA_DIR
+from ..store import DEFAULTS
+from .widgets import COUNTRIES
+
+REPO = "hengcoder9/addmember-tg"
+RELEASES_URL = f"https://github.com/{REPO}/releases/latest"
+LATEST_API = f"https://api.github.com/repos/{REPO}/releases/latest"
+
+
+def _label(text, name=None, wrap=False):
+    lbl = QLabel(text)
+    if name:
+        lbl.setObjectName(name)
+    lbl.setWordWrap(wrap)
+    return lbl
+
+
+def _card(title, lead=None):
+    card = QFrame()
+    card.setObjectName("card")
+    lay = QVBoxLayout(card)
+    lay.setContentsMargins(18, 14, 18, 16)
+    lay.setSpacing(10)
+    lay.addWidget(_label(title, "h2"))
+    if lead:
+        lay.addWidget(_label(lead, "muted", wrap=True))
+    return card, lay
+
+
+def _row(lay, label, widget, hint=None):
+    row = QHBoxLayout()
+    row.setSpacing(12)
+    name = QLabel(label)
+    name.setFixedWidth(250)
+    row.addWidget(name)
+    row.addWidget(widget)
+    if hint:
+        row.addWidget(_label(hint, "muted", wrap=True), 1)
+    else:
+        row.addStretch(1)
+    lay.addLayout(row)
+
+
+def _version_tuple(text):
+    parts = []
+    for p in str(text).lstrip("vV").split("."):
+        digits = "".join(ch for ch in p if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+class SettingsTab(QWidget):
+    _update_result = Signal(str, bool)   # (message, newer version available); sent from the check thread
+
+    def __init__(self, worker, settings, members):
+        super().__init__()
+        self.worker = worker
+        self.settings = settings
+        self.members = members
+        self._loading = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        outer.addWidget(scroll)
+        body = QWidget()
+        scroll.setWidget(body)
+        col = QVBoxLayout(body)
+        col.setContentsMargins(14, 14, 14, 14)
+        col.setSpacing(14)
+        holder = QHBoxLayout()
+        holder.addStretch(1)
+        inner = QVBoxLayout()
+        inner.setSpacing(14)
+        holder.addLayout(inner, 4)
+        holder.addStretch(1)
+        col.addLayout(holder)
+        col.addStretch(1)
+
+        # --- adding people
+        card, lay = _card("Adding people", "Also shown on the Members tab. A slower pace and a smaller daily "
+                                           "maximum keep your accounts safer.")
+        self.delay = QSpinBox()
+        self.delay.setRange(10, 3600)
+        self.delay.setSuffix(" s")
+        self.delay.setFixedWidth(120)
+        _row(lay, "Wait between adds", self.delay, "Minimum 10 seconds. 30 s or more is safer.")
+        self.limit = QSpinBox()
+        self.limit.setRange(1, 200)
+        self.limit.setFixedWidth(120)
+        _row(lay, "Max per day (adds + links)", self.limit,
+             "Shared by all your accounts. New accounts get limited faster; 40–80 a day is safer.")
+        self.flood = QSpinBox()
+        self.flood.setRange(1, 60)
+        self.flood.setSuffix(" min")
+        self.flood.setFixedWidth(120)
+        _row(lay, "Stop if Telegram asks to wait over", self.flood,
+             "Shorter waits are waited out automatically; longer ones stop the run and keep the rest Ready.")
+        self.adding_controls = (self.delay, self.limit, self.flood)
+        inner.addWidget(card)
+
+        # --- numbers
+        card, lay = _card("Phone numbers")
+        self.country = QComboBox()
+        for name, code in COUNTRIES:
+            self.country.addItem(f"{code}  {name}", code)
+        self.country.addItem("None (need +code)", "")
+        self.country.setFixedWidth(220)
+        self.country.view().setMinimumWidth(240)
+        _row(lay, "Local numbers", self.country,
+             "Added to numbers written without a country code, e.g. 012 345 678 → +855 12 345 678.")
+        inner.addWidget(card)
+
+        # --- invite link message
+        card, lay = _card("When privacy settings block adding",
+                          "Some people's Telegram settings don't allow being added to groups. The app can send "
+                          "them your group's invite link instead. It counts toward the daily maximum.")
+        self.send_link = QCheckBox("Send them the invite link instead")
+        lay.addWidget(self.send_link)
+        self.message = QPlainTextEdit()
+        self.message.setFixedHeight(90)
+        lay.addWidget(self.message)
+        msg_row = QHBoxLayout()
+        msg_row.addWidget(_label("Use {name}, {group} and {link}. Saved as you type.", "muted"))
+        msg_row.addStretch(1)
+        self.btn_default_msg = QPushButton("Restore default")
+        msg_row.addWidget(self.btn_default_msg)
+        lay.addLayout(msg_row)
+        inner.addWidget(card)
+
+        # --- data folder
+        card, lay = _card("Data on this computer",
+                          "Settings, logins and daily counters are kept in this folder. Don't share its "
+                          "sessions folder: anyone with it is logged in as you.")
+        path_row = QHBoxLayout()
+        self.path = _label(str(DATA_DIR))
+        self.path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        path_row.addWidget(self.path, 1)
+        self.btn_folder = QPushButton("Open data folder")
+        path_row.addWidget(self.btn_folder)
+        lay.addLayout(path_row)
+        inner.addWidget(card)
+
+        # --- app keys
+        card, lay = _card("Telegram app keys")
+        self.keys = _label("", wrap=True)
+        lay.addWidget(self.keys)
+        lay.addWidget(_label("To change them, log out on the Account tab, then press App keys on the login screen.",
+                             "muted", wrap=True))
+        inner.addWidget(card)
+
+        # --- about
+        card, lay = _card("About")
+        ver_row = QHBoxLayout()
+        ver_row.addWidget(_label(f"TG Member Manager {__version__}"))
+        ver_row.addStretch(1)
+        self.btn_update = QPushButton("Check for updates")
+        self.btn_download = QPushButton("Download update")
+        self.btn_download.setObjectName("primary")
+        self.btn_download.hide()
+        ver_row.addWidget(self.btn_update)
+        ver_row.addWidget(self.btn_download)
+        lay.addLayout(ver_row)
+        self.update_status = _label("", "muted", wrap=True)
+        self.update_status.hide()
+        lay.addWidget(self.update_status)
+        inner.addWidget(card)
+
+        # --- wiring
+        self._msg_timer = QTimer(self)
+        self._msg_timer.setSingleShot(True)
+        self._msg_timer.setInterval(600)
+        self._msg_timer.timeout.connect(self._save_message)
+        self.delay.valueChanged.connect(self._delay_changed)
+        self.limit.valueChanged.connect(self._limit_changed)
+        self.flood.valueChanged.connect(self._flood_changed)
+        self.country.currentIndexChanged.connect(self._country_changed)
+        self.send_link.toggled.connect(self._send_link_changed)
+        self.message.textChanged.connect(self._message_edited)
+        self.btn_default_msg.clicked.connect(lambda: self.message.setPlainText(DEFAULTS["link_message"]))
+        self.btn_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(DATA_DIR))))
+        self.btn_update.clicked.connect(self.check_updates)
+        self.btn_download.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(RELEASES_URL)))
+        self._update_result.connect(self._show_update_result)
+        worker.job_state.connect(lambda *_: self._update_enabled())
+        self.reload()
+
+    # ------------------------------------------------------------------ load / save
+    def showEvent(self, event):
+        self.reload()   # the Members tab may have changed the same options
+        super().showEvent(event)
+
+    def reload(self):
+        self._loading = True
+        m = self.members
+        self.delay.setValue(m.delay.value())
+        self.limit.setValue(m.limit.value())
+        self.flood.setValue(max(1, min(60, round(int(self.settings.get("max_flood_wait")) / 60))))
+        self.country.setCurrentIndex(m.country.currentIndex())
+        self.send_link.setChecked(m.send_link.isChecked())
+        if not self.message.hasFocus():
+            self.message.setPlainText(self.settings.get("link_message"))
+        self.keys.setText(self._keys_text())
+        self._loading = False
+        self._update_enabled()
+
+    def _keys_text(self):
+        sid = str(self.settings.get("api_id") or "").strip()
+        shash = str(self.settings.get("api_hash") or "").strip()
+        if sid.isdigit() and len(shash) >= 20:
+            return "In use: <b>your own keys</b>, saved on the App keys screen."
+        if API_ID and len(API_HASH) >= 20:
+            return "In use: <b>keys built into this copy of the app</b>. You don't need to enter any."
+        return "<b>Not set yet.</b> The Account tab asks for them before you log in."
+
+    def _update_enabled(self):
+        busy = self.members.job is not None
+        for w in self.adding_controls + (self.send_link,):
+            w.setEnabled(not busy)
+            w.setToolTip("Can't be changed while adding is running" if busy else "")
+
+    def _delay_changed(self, v):
+        if not self._loading:
+            self.members.delay.setValue(v)       # the Members tab saves it
+
+    def _limit_changed(self, v):
+        if not self._loading:
+            self.members.limit.setValue(v)
+
+    def _flood_changed(self, v):
+        if not self._loading:
+            self.settings.set(max_flood_wait=v * 60)
+
+    def _country_changed(self, i):
+        if not self._loading:
+            self.members.country.setCurrentIndex(i)
+
+    def _send_link_changed(self, on):
+        if not self._loading:
+            self.members.send_link.setChecked(on)
+
+    def _message_edited(self):
+        if not self._loading:
+            self._msg_timer.start()
+
+    def _save_message(self):
+        text = self.message.toPlainText().strip()
+        if text:
+            self.settings.set(link_message=text)
+
+    def hideEvent(self, event):
+        if self._msg_timer.isActive():
+            self._save_message()
+            self._msg_timer.stop()
+        super().hideEvent(event)
+
+    # ------------------------------------------------------------------ updates
+    def check_updates(self):
+        self.btn_update.setEnabled(False)
+        self.btn_update.setText("Checking…")
+        threading.Thread(target=self._fetch_latest, daemon=True).start()
+
+    def _fetch_latest(self):
+        try:
+            req = urllib.request.Request(LATEST_API, headers={"User-Agent": "TG-Member-Manager",
+                                                              "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                tag = json.loads(resp.read().decode("utf-8")).get("tag_name") or ""
+        except Exception:
+            self._update_result.emit("Couldn't check for updates. Are you online? You can also open the "
+                                     "releases page with Download update.", True)
+            return
+        latest = tag.lstrip("vV")
+        if latest and _version_tuple(latest) > _version_tuple(__version__):
+            self._update_result.emit(f"Version {latest} is available (you have {__version__}). Download the "
+                                     "installer and run it: your logins and settings are kept.", True)
+        else:
+            self._update_result.emit(f"You have the latest version ({__version__}).", False)
+
+    def _show_update_result(self, text, offer_download):
+        self.btn_update.setEnabled(True)
+        self.btn_update.setText("Check for updates")
+        self.update_status.setText(text)
+        self.update_status.show()
+        self.btn_download.setVisible(offer_download)
