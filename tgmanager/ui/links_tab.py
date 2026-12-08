@@ -4,6 +4,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QHBoxLayout, QHeade
                                QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
+from .post_dialog import PostLinkDialog
 from .theme import MUTED, STATUS_COLORS
 from .widgets import ChatCombo
 
@@ -52,10 +53,13 @@ class LinksTab(QWidget):
         self.status.setObjectName("muted")
         act.addWidget(self.status)
         self.btn_copy = QPushButton("Copy link")
+        self.btn_post = QPushButton("Post to my group…")
+        self.btn_post.setToolTip("Post the selected link as a message in a group or channel you run, and pin it")
         self.btn_revoke = QPushButton("Revoke")
         self.btn_revoke.setObjectName("danger")
         act.addStretch(1)
         act.addWidget(self.btn_copy)
+        act.addWidget(self.btn_post)
         act.addWidget(self.btn_revoke)
         root.addLayout(act)
 
@@ -88,6 +92,7 @@ class LinksTab(QWidget):
         self.chat.currentIndexChanged.connect(lambda *_: self.refresh())
         self.btn_create.clicked.connect(self.create)
         self.btn_copy.clicked.connect(self.copy)
+        self.btn_post.clicked.connect(self.post)
         self.btn_revoke.clicked.connect(self.revoke)
         self.approval.toggled.connect(lambda v: self.limit.setEnabled(not v))
         worker.invite_links.connect(self.on_rows)
@@ -154,6 +159,18 @@ class LinksTab(QWidget):
         r = self._current()
         if r:
             QGuiApplication.clipboard().setText(r["link"])
+
+    def post(self):
+        r = self._current()
+        if not r:
+            QMessageBox.information(self, "Pick a link", "Select the invite link to post first.")
+            return
+        if r["state"] != "Active":
+            QMessageBox.warning(self, "Link not active", f"This link is {r['state'].lower()}. Pick an active one.")
+            return
+        group = self.chat.currentText().rsplit("  (", 1)[0]
+        PostLinkDialog(self, self.worker, self.worker.settings, r["link"], group,
+                       self.chat.currentData(), r["title"]).exec()
 
     def revoke(self):
         r = self._current()

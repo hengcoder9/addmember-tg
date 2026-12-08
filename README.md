@@ -17,8 +17,8 @@ Windows SmartScreen may warn that the app is unrecognized, because it isn't code
 |---|---|
 | **Members** | Import an Excel/CSV list of people who agreed to join → **Check list** shows each person's Telegram name and photo → **Start adding** adds them to your group one at a time, with a wait between adds and a daily cap. Live table (Ready / Done / Already member / Privacy / Link sent / Skipped / Failed), counters, progress bar, log, **Export results** to Excel. |
 | **Join Requests** | People who opened an "approval needed" invite link. Approve / decline selected, or all. |
-| **Invite Links** | Make one tracked link per place you share it (Facebook ad, TikTok, page post…). "Joined" shows how many people came from each link. Copy / revoke. |
-| **Referrals** | Give each helper or partner their own invite link. A leaderboard shows how many people each one brought, and who joined. Export to Excel. |
+| **Invite Links** | Make one tracked link per place you share it (Facebook ad, TikTok, page post…). "Joined" shows how many people came from each link. Copy / revoke, or **Post to my group…**: post the link with your own message in a group or channel you run, and pin it. |
+| **Referrals** | Give each helper or partner their own invite link. A leaderboard shows how many people each one brought, and who joined. Post a link to your group, export to Excel. |
 | **Account** | Log in with your Telegram account by QR code or phone number. Keep up to 3 of your own accounts and switch between them. |
 | **Settings** | Wait between adds, daily maximum, when to stop on a long Telegram wait, default country for local numbers, the invite-link message, the data folder, which app keys are in use, and **Check for updates**. |
 

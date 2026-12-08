@@ -18,6 +18,9 @@ DEFAULTS = {
     "max_flood_wait": 900,    # if Telegram asks to wait longer than this, stop the run
     "send_link_on_privacy": False,
     "link_message": "Hi {name}! As agreed, here is the link to join {group}: {link}",
+    "post_message": "Join {group} on Telegram 👉 {link}",   # posted in your own group/channel
+    "post_pin": True,
+    "post_notify": False,
 }
 
 

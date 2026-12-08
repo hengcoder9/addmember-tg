@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QDialogBut
 
 from ..listio import export_table
 from ..worker import REF_NAME_MAX
+from .post_dialog import PostLinkDialog
 from .theme import MUTED, STATUS_COLORS
 from .widgets import ChatCombo, Counter
 
@@ -134,12 +135,14 @@ class ReferralsTab(QWidget):
         self.btn_copy = QPushButton("Copy link")
         self.btn_copy_msg = QPushButton("Copy invite message")
         self.btn_copy_msg.setToolTip("A ready-to-send message with the link, for the referrer to share.")
+        self.btn_post = QPushButton("Post to my group…")
+        self.btn_post.setToolTip("Post the selected referral link as a message in a group or channel you run")
         self.btn_export = QPushButton("Export leaderboard")
         self.btn_revoke = QPushButton("Revoke")
         self.btn_revoke.setObjectName("danger")
         self.btn_delete = QPushButton("Delete")
         self.btn_delete.setObjectName("danger")
-        for b in (self.btn_copy, self.btn_copy_msg, self.btn_export, self.btn_revoke, self.btn_delete):
+        for b in (self.btn_copy, self.btn_copy_msg, self.btn_post, self.btn_export, self.btn_revoke, self.btn_delete):
             act.addWidget(b)
         root.addLayout(act)
 
@@ -167,6 +170,7 @@ class ReferralsTab(QWidget):
         self.btn_many.clicked.connect(self.create_many)
         self.btn_copy.clicked.connect(self.copy_link)
         self.btn_copy_msg.clicked.connect(self.copy_message)
+        self.btn_post.clicked.connect(self.post)
         self.btn_export.clicked.connect(self.export)
         self.btn_revoke.clicked.connect(self.revoke)
         self.btn_delete.clicked.connect(self.delete)
@@ -354,6 +358,17 @@ class ReferralsTab(QWidget):
         if r:
             QGuiApplication.clipboard().setText(SHARE_TEXT.format(group=self._chat_title(), link=r["link"]))
             self.status.setText(f"Copied an invite message with {r['name']}'s link. Send it to them to share.")
+
+    def post(self):
+        r = self._current()
+        if not r:
+            QMessageBox.information(self, "Pick a referrer", "Select the referral link to post first.")
+            return
+        if r["state"] != "Active":
+            QMessageBox.warning(self, "Link not active", f"This link is {r['state'].lower()}. Pick an active one.")
+            return
+        PostLinkDialog(self, self.worker, self.worker.settings, r["link"], self._chat_title(),
+                       self.chat.currentData(), r["name"]).exec()
 
     def revoke(self):
         r = self._current()

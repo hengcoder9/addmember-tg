@@ -137,6 +137,7 @@ class Worker(QObject):
     accounts_changed = Signal(list)      # saved accounts [{session, id, name, username, phone}], active session
     importers = Signal(str, object)      # link, people who joined with it (None = failed to load)
     notice = Signal(str, str)            # title, text (shown as a message box)
+    posted = Signal(bool, str)           # posting an invite link to your group: ok, what happened
 
     def __init__(self, settings, usage):
         super().__init__()
@@ -151,6 +152,7 @@ class Worker(QObject):
         self._client_session = None   # session the current client was opened with
         self._return_to = None        # account to go back to if adding another one is cancelled
         self._chats = {}          # peer id -> entity
+        self.chat_list = []       # the same chats as dicts (what the chats signal sent)
         self._people = {}         # row index -> resolved User
         self._contacts = {}       # user id -> User, from your own contact list
         self._req_users = {}      # chat id -> {user id: User}
@@ -291,6 +293,7 @@ class Worker(QObject):
         self.me = None
         self._phone = self._code_hash = None
         self._chats = {}
+        self.chat_list = []
         self._people.clear()
         self._contacts = {}
         self._link_cache.clear()
@@ -363,6 +366,7 @@ class Worker(QObject):
         self.client = None
         self.me = None
         self._chats = {}
+        self.chat_list = []
         self._people.clear()
         self._link_cache.clear()
         self._req_users.clear()
@@ -618,6 +622,7 @@ class Worker(QObject):
         self.me = None
         self._phone = self._code_hash = None
         self._chats = {}
+        self.chat_list = []
         self._people.clear()
         self._link_cache.clear()
         self._req_users.clear()
@@ -675,6 +680,7 @@ class Worker(QObject):
             })
         out.sort(key=lambda c: (not c["is_admin"], c["title"].lower()))
         self._chats = chats
+        self.chat_list = out
         self.chats.emit(out)
         self.log.emit(f"Found {len(out)} groups/channels you can add people to or manage.", "info")
 
@@ -1125,6 +1131,52 @@ class Worker(QObject):
         self._link_cache.pop(chat_id, None)
         self.log.emit(f"Revoked {link}", "ok")
         await self._load_links(chat_id)
+
+    # ------------------------------------------------------------------ post a link to your own group
+    def post_link(self, chat_id, text, pin, notify):
+        """Send one message (your invite link) to a group/channel you're an admin of, and pin it if asked."""
+        if self._authorized():
+            self._submit(self._post_link(chat_id, text, pin, notify), quiet=True)
+        else:
+            self.posted.emit(False, "Log in first.")
+
+    async def _post_link(self, chat_id, text, pin, notify):
+        entity = self._chats.get(chat_id)
+        title = getattr(entity, "title", "the group")
+        if entity is None:
+            self.posted.emit(False, "That group isn't in your list any more. Press Refresh groups and try again.")
+            return
+        try:
+            msg = await self.client.send_message(entity, text, link_preview=True)
+        except errors.FloodWaitError as e:
+            self.posted.emit(False, f"Telegram asks to wait {_human_wait(e.seconds)} before posting there again.")
+            return
+        except errors.SlowModeWaitError as e:
+            self.posted.emit(False, f"Slow mode is on in {title}: you can post again in {_human_wait(e.seconds)}.")
+            return
+        except (errors.ChatWriteForbiddenError, errors.ChatAdminRequiredError, errors.UserBannedInChannelError,
+                errors.ChannelPrivateError):
+            self.posted.emit(False, f"You aren't allowed to post in {title}. In a channel you need the "
+                                    "admin right “Post messages”.")
+            return
+        except errors.RPCError as e:
+            self.posted.emit(False, f"Telegram didn't post it: {e.message or e}")
+            return
+        except Exception:
+            self.posted.emit(False, "Couldn't post it (see the log).")
+            raise
+        done = f"Posted your invite link in {title}."
+        if pin:
+            try:
+                await self.client.pin_message(entity, msg, notify=bool(notify))
+                done = f"Posted and pinned your invite link in {title}."
+            except errors.RPCError as e:
+                reason = ("you need the admin right “Pin messages”"
+                          if isinstance(e, errors.ChatAdminRequiredError) or "ADMIN" in (e.message or "")
+                          else (e.message or str(e)))
+                done = f"Posted your invite link in {title}, but couldn't pin it: {reason}."
+        self.log.emit(done, "ok")
+        self.posted.emit(True, done)
 
     # ------------------------------------------------------------------ referrals
     # A referral link is an ordinary invite link whose title starts with REF_PREFIX. Telegram keeps
