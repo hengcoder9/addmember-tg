@@ -65,6 +65,13 @@ Duplicates are removed. See `sample_list.csv`.
 People looked up **by phone** are saved to your Telegram contacts. That's how Telegram finds an account
 from a number.
 
+### Collect a list with a sign-up form
+
+Don't have a list yet? **[Make a Google sign-up form](signup_form/README.md)**: one script, run once in your
+Google account, creates a form where people leave their name and phone number and tick *"Yes, add me to …"*.
+Share the form's link on your page, ads and chats. The answers sheet downloads as CSV or Excel and imports with
+**Import list** as it is, so you only add people who asked to join.
+
 ## Adding: how it behaves
 
 - **Start adding** only works after you tick *"Everyone on this list agreed to be added to my group"*.
