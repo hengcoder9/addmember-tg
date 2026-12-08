@@ -77,27 +77,6 @@ def _invite_row(inv):
     }
 
 
-def _member_row(user):
-    """One person in your own group, from iter_participants (which sets user.participant)."""
-    p = getattr(user, "participant", None)
-    if isinstance(p, (types.ChannelParticipantCreator, types.ChatParticipantCreator)):
-        role = "Owner"
-    elif isinstance(p, (types.ChannelParticipantAdmin, types.ChatParticipantAdmin)):
-        role = "Admin"
-    elif isinstance(p, types.ChannelParticipantBanned):
-        role = "Restricted"
-    else:
-        role = "Member"
-    if user.bot:
-        role = "Bot" if role == "Member" else f"{role} (bot)"
-    username = user.username or next((u.username for u in (getattr(user, "usernames", None) or []) if u.active), "")
-    return {
-        "user_id": user.id, "name": "Deleted account" if user.deleted else _display_name(user),
-        "username": username or "", "role": role, "joined": _fmt_date(getattr(p, "date", None)),
-        "deleted": bool(user.deleted), "bot": bool(user.bot),
-    }
-
-
 def _session_file(name):
     return SESSIONS_DIR / f"{name}.session"
 
@@ -160,7 +139,6 @@ class Worker(QObject):
     notice = Signal(str, str)            # title, text (shown as a message box)
     posted = Signal(bool, str)           # posting an invite link to your group: ok, what happened
     cleanup_done = Signal(list, int)     # auto-delete: ids of rules that are finished, posts deleted this pass
-    group_members = Signal(object, object)  # chat id, {"rows": [...], "total": n} (None = failed to load)
 
     def __init__(self, settings, usage):
         super().__init__()
@@ -1415,35 +1393,3 @@ class Worker(QObject):
             self.importers.emit(link, None)
             raise
         self.importers.emit(link, rows)
-
-    # ------------------------------------------------------------------ your group's member list
-    # Only for groups and channels where you are an admin: a list of the people already in YOUR group,
-    # to save or check. It never feeds the adding list: these people joined your group, not another one.
-    def load_members(self, chat_id):
-        if self._authorized(quiet=True):
-            self._submit(self._load_members(chat_id), quiet=True)
-        else:
-            self.group_members.emit(chat_id, None)
-
-    async def _load_members(self, chat_id):
-        try:
-            entity = self._chats[chat_id]
-            if not (entity.creator or entity.admin_rights):
-                raise PermissionError(f"You need to be an admin of “{entity.title}” to list its members.")
-            rows = []
-            it = self.client.iter_participants(entity)
-            async for user in it:
-                rows.append(_member_row(user))
-                if len(rows) % 1000 == 0:
-                    self.log.emit(f"Loaded {len(rows):,} members of “{entity.title}”…", "info")
-            total = max(it.total or 0, len(rows))
-        except Exception:
-            self.group_members.emit(chat_id, None)
-            raise
-        rows.sort(key=lambda r: ({"Owner": 0, "Admin": 1}.get(r["role"], 2), r["name"].lower()))
-        self.group_members.emit(chat_id, {"rows": rows, "total": total})
-        if len(rows) < total:
-            self.log.emit(f"Loaded {len(rows):,} of {total:,} members of “{entity.title}”. Telegram only lists "
-                          f"part of very large groups and channels.", "warn")
-        else:
-            self.log.emit(f"Loaded {len(rows):,} members of “{entity.title}”.", "info")
