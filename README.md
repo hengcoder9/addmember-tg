@@ -97,3 +97,13 @@ desktop shortcuts and an Installed apps entry. The app's `data` folder (login, s
 the exe; upgrades keep it, and the uninstaller asks whether to delete it. To skip the App keys screen for
 everyone who installs it, copy `tgmanager\appkeys_local.example.py` to `tgmanager\appkeys_local.py`
 (git-ignored) and put your keys there before building.
+
+Keys built into an installer can be pulled out of it, so only share that build with people you trust.
+For a public download (for example a GitHub release), build without them:
+
+```powershell
+.venv\Scripts\python packaging\build.py --no-keys
+```
+
+Output: `dist\installer-public\TG-Member-Manager-Setup-<version>.exe`. People who install it enter their own
+API ID and hash once, on the App keys screen.

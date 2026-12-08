@@ -1,6 +1,10 @@
 """Build the Windows installer: dist\\installer\\TG-Member-Manager-Setup-<version>.exe
 
-    .venv\\Scripts\\python packaging\\build.py
+    .venv\\Scripts\\python packaging\\build.py              your own build (app keys built in, if set)
+    .venv\\Scripts\\python packaging\\build.py --no-keys    public build -> dist\\installer-public\\
+
+--no-keys leaves tgmanager/appkeys_local.py out, so the installer is safe to share: people enter
+their own API ID / hash once on the App keys screen.
 
 Steps: make the icon -> PyInstaller (one folder, no console) -> Inno Setup (ISCC).
 Needs: pip install pyinstaller, and Inno Setup 6 (winget install JRSoftware.InnoSetup).
@@ -63,8 +67,9 @@ def find_iscc():
 
 
 def main():
+    no_keys = "--no-keys" in sys.argv[1:]
     ver = version()
-    print(f"== Building {APP_NAME} {ver}")
+    print(f"== Building {APP_NAME} {ver}" + ("  (public: no app keys)" if no_keys else ""))
     icon = BUILD / "icon.ico"
     make_icon(icon)
 
@@ -75,14 +80,16 @@ def main():
         "--add-data", f"{ROOT / 'tgmanager' / 'ui' / 'assets'}{os.pathsep}tgmanager/ui/assets",
         "--collect-submodules", "qrcode",
         "--exclude-module", "tkinter", "--exclude-module", "unittest",
+        *(["--exclude-module", "tgmanager.appkeys_local"] if no_keys else []),
         "--distpath", str(DIST), "--workpath", str(BUILD / "pyinstaller"), "--specpath", str(BUILD),
         str(ROOT / "main.py"),
     ], check=True, cwd=ROOT)
 
     print("== Inno Setup")
-    subprocess.run([str(find_iscc()), f"/DAppVersion={ver}", str(ROOT / "packaging" / "installer.iss")],
-                   check=True, cwd=ROOT / "packaging")
-    out = DIST / "installer" / f"TG-Member-Manager-Setup-{ver}.exe"
+    out_dir = DIST / ("installer-public" if no_keys else "installer")
+    subprocess.run([str(find_iscc()), f"/DAppVersion={ver}", f"/O{out_dir}",
+                    str(ROOT / "packaging" / "installer.iss")], check=True, cwd=ROOT / "packaging")
+    out = out_dir / f"TG-Member-Manager-Setup-{ver}.exe"
     print(f"\nDone: {out}  ({out.stat().st_size / 1e6:.1f} MB)")
 
 
