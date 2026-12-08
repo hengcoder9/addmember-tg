@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMainWindow, QMenu, QMessage
 
 from .account_tab import AccountTab
 from .appicon import app_icon_pixmap
+from .autoreply_tab import AutoReplyTab
 from .group_members_tab import GroupMembersTab
 from .links_tab import LinksTab
 from .members_tab import MembersTab
@@ -74,12 +75,14 @@ class MainWindow(QMainWindow):
         self.links = LinksTab(worker)
         self.referrals = ReferralsTab(worker)
         self.group_members = GroupMembersTab(worker)
+        self.autoreply = AutoReplyTab(worker, settings)
         self.settings_tab = SettingsTab(worker, settings, self.members)
         self.tabs.addTab(self.members, "Members")
         self.tabs.addTab(self.requests, "Join Requests")
         self.tabs.addTab(self.links, "Invite Links")
         self.tabs.addTab(self.referrals, "Referrals")
         self.tabs.addTab(self.group_members, "Group Members")
+        self.tabs.addTab(self.autoreply, "Auto Reply")
         self.tabs.addTab(self.account, "Account")
         self.tabs.addTab(self.settings_tab, "Settings")
 
@@ -140,6 +143,7 @@ class MainWindow(QMainWindow):
         for combo in (self.members.chat, self.requests.chat, self.links.chat, self.referrals.chat,
                       self.group_members.chat):
             combo.fill(chats, logged_in)
+        self.autoreply.set_chats(chats, logged_in)
         if logged_in:
             QTimer.singleShot(5000, self.run_cleanup)   # the chats are known now
 

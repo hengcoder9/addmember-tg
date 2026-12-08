@@ -28,7 +28,21 @@ DEFAULTS = {
     "signup_group": "",         # sign-up form helper: group name and "run by" put into the Google Form script
     "signup_from": "",
     "auto_delete": [],          # rules for that: {id, account_id, chat_id, chat_title, link, days, created, last_post}
+    # Auto Reply tab. Private messages: reply once per person per cooldown, only while the app is open.
+    "auto_reply": {"enabled": False, "keywords": [], "cooldown_hours": 24, "skip_contacts": True,
+                   "text": "Hi {name}! Thanks for your message. We'll answer you soon."},
+    "auto_reply_seen": {},      # "<your id>:<their id>" -> unix time of the last auto-reply
+    # New members of your groups: one welcome per batch of joins, the previous welcome deleted.
+    "welcome": {"enabled": False, "chats": [], "delete_previous": True,
+                "text": "Welcome {name} to {group}! 👋"},
+    "welcome_last": {},         # chat id -> id of the last welcome message (deleted when the next is posted)
 }
+
+
+def section(settings, key):
+    """A dict setting merged over its defaults (a copy: change it, then settings.set(key=...))."""
+    value = settings.get(key)
+    return {**DEFAULTS[key], **(value if isinstance(value, dict) else {})}
 
 
 def _read(path, fallback):
@@ -53,6 +67,7 @@ def _write(path, data):
 
 class Settings:
     def __init__(self):
+        self._lock = threading.Lock()   # the window and the Telegram thread both save settings
         self.data = dict(DEFAULTS)
         saved = _read(SETTINGS_FILE, {})
         if isinstance(saved, dict):
@@ -62,8 +77,9 @@ class Settings:
         return self.data.get(key, DEFAULTS.get(key))
 
     def set(self, **values):
-        self.data.update(values)
-        _write(SETTINGS_FILE, self.data)
+        with self._lock:
+            self.data.update(values)
+            _write(SETTINGS_FILE, self.data)
 
 
 class DailyUsage:

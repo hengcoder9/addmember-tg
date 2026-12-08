@@ -8,19 +8,31 @@ several accounts, or pick people by online status. It works with one account and
 with a list of people who agreed to join.
 """
 import asyncio
+import collections
 import datetime
+import html
 import random
 import re
 import threading
+import time
 
 from PySide6.QtCore import QObject, Signal
-from telethon import TelegramClient, errors, functions, types, utils
+from telethon import TelegramClient, errors, events, functions, types, utils
 
 from .appkeys import api_credentials
 from .paths import SESSIONS_DIR
+from .store import section
 
 MAX_ACCOUNTS = 3       # like Telegram Desktop: a few of your own accounts, one active at a time
 LEGACY_SESSION = "account"
+
+# Auto Reply tab
+AUTO_REPLY_PER_HOUR = 30        # at most this many private auto-replies an hour, whatever comes in
+AUTO_REPLY_DELAY = (2.0, 6.0)   # wait a few seconds before replying, like a person would
+AUTO_REPLY_KEEP_DAYS = 30       # forget who got a reply after this long
+TELEGRAM_SERVICE_ID = 777000    # login codes and notices from Telegram itself: never reply
+WELCOME_BATCH_SECONDS = 10      # people who join within this time get one welcome together
+WELCOME_MAX_NAMES = 10          # name at most this many in one welcome ("… and 5 others")
 
 # Telegram error code -> (row status, explanation, stop the whole run?)
 # Errors about the account or group (stop=True) leave the person Ready, so they are tried next run.
@@ -201,6 +213,9 @@ class Worker(QObject):
         self._job = None
         self._stop = False
         self._paused = False
+        self._reply_times = collections.deque()   # when recent auto-replies went out (hourly cap)
+        self._reply_capped = False                # the "hourly cap reached" note was logged
+        self._welcome_pending = {}                # chat id -> users waiting for the next welcome
         self.loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, name="telegram", daemon=True)
         self._thread.start()
@@ -434,6 +449,9 @@ class Worker(QObject):
                 device_model="TG Member Manager", system_version="Windows", app_version="1.1",
                 flood_sleep_threshold=0,  # every FLOOD_WAIT reaches our own logged, cancellable wait
             )
+            # Auto Reply tab: both handlers read their settings on every event, so changes apply at once
+            self.client.add_event_handler(self._on_private_message, events.NewMessage(incoming=True))
+            self.client.add_event_handler(self._on_chat_action, events.ChatAction())
         if not self.client.is_connected():
             await self.client.connect()
         return True
@@ -1580,3 +1598,120 @@ class Worker(QObject):
             self.log.emit(f"Loaded {len(rows):,} of {total:,} members of “{entity.title}”. {why}", "warn")
         else:
             self.log.emit(f"Loaded {len(rows):,} members of “{entity.title}”.", "info")
+
+    # ------------------------------------------------------------------ Auto Reply tab
+    # Both only answer people who came to you: someone who messaged your account, or joined your group.
+    async def _on_private_message(self, event):
+        try:
+            if self.me is None or not event.is_private or event.message.out:
+                return
+            cfg = section(self.settings, "auto_reply")
+            if not cfg["enabled"] or not str(cfg["text"]).strip():
+                return
+            if event.sender_id in (None, self.me.id, TELEGRAM_SERVICE_ID):
+                return
+            sender = await event.get_sender()
+            if (not isinstance(sender, types.User) or sender.bot or sender.is_self or sender.support
+                    or sender.deleted):
+                return
+            if cfg["skip_contacts"] and sender.contact:
+                return
+            keywords = [str(k).strip().lower() for k in cfg["keywords"] if str(k).strip()]
+            if keywords and not any(k in (event.message.message or "").lower() for k in keywords):
+                return
+            now = time.time()
+            key = f"{self.me.id}:{sender.id}"
+            seen = dict(self.settings.get("auto_reply_seen") or {})
+            if now - float(seen.get(key, 0)) < float(cfg["cooldown_hours"]) * 3600:
+                return
+            while self._reply_times and now - self._reply_times[0] > 3600:
+                self._reply_times.popleft()
+            if len(self._reply_times) >= AUTO_REPLY_PER_HOUR:
+                if not self._reply_capped:
+                    self._reply_capped = True
+                    self.log.emit(f"Auto-reply paused: {AUTO_REPLY_PER_HOUR} replies sent in the last hour. "
+                                  "It starts again by itself.", "warn")
+                return
+            self._reply_capped = False
+            # mark them now, so a few quick messages in a row get one reply
+            keep = now - AUTO_REPLY_KEEP_DAYS * 86400
+            seen = {k: v for k, v in seen.items() if float(v) > keep}
+            seen[key] = now
+            self.settings.set(auto_reply_seen=seen)
+            self._reply_times.append(now)
+            text = str(cfg["text"]).replace("{name}", sender.first_name or "there")
+            await asyncio.sleep(random.uniform(*AUTO_REPLY_DELAY))
+            try:
+                await self.client.send_message(sender, text)
+            except errors.FloodWaitError as e:
+                self.log.emit(f"Auto-reply to {_display_name(sender)} not sent: Telegram asks to wait "
+                              f"{_human_wait(e.seconds)}.", "warn")
+                return
+            except errors.RPCError as e:
+                self.log.emit(f"Auto-reply to {_display_name(sender)} not sent: {e.message or e}", "warn")
+                return
+            self.log.emit(f"Auto-replied to {_display_name(sender)}.", "info")
+        except Exception as e:   # never let a reply problem disturb the rest of the app
+            self.log.emit(f"Auto-reply problem: {type(e).__name__}: {e}", "err")
+
+    async def _on_chat_action(self, event):
+        try:
+            if self.me is None or not (event.user_joined or event.user_added):
+                return
+            cfg = section(self.settings, "welcome")
+            chat_id = event.chat_id
+            if not cfg["enabled"] or chat_id not in {int(c) for c in cfg["chats"]}:
+                return
+            users = [u for u in (await event.get_users() or [])
+                     if isinstance(u, types.User) and not u.bot and not u.is_self and not u.deleted]
+            if not users:
+                return
+            if chat_id in self._welcome_pending:      # a welcome is already waiting: join it
+                self._welcome_pending[chat_id].extend(users)
+            else:
+                self._welcome_pending[chat_id] = list(users)
+                asyncio.ensure_future(self._send_welcome(chat_id))
+        except Exception as e:
+            self.log.emit(f"Welcome problem: {type(e).__name__}: {e}", "err")
+
+    async def _send_welcome(self, chat_id):
+        try:
+            await asyncio.sleep(WELCOME_BATCH_SECONDS)
+            users = self._welcome_pending.pop(chat_id, [])
+            cfg = section(self.settings, "welcome")
+            if (not users or self.client is None or self.me is None or not cfg["enabled"]
+                    or chat_id not in {int(c) for c in cfg["chats"]}):
+                return
+            unique = list({u.id: u for u in users}.values())
+            names = ", ".join(f'<a href="tg://user?id={u.id}">{html.escape(u.first_name or _display_name(u))}</a>'
+                              for u in unique[:WELCOME_MAX_NAMES])
+            if len(unique) > WELCOME_MAX_NAMES:
+                names += f" and {len(unique) - WELCOME_MAX_NAMES} others"
+            entity = self._chats.get(chat_id) or await self.client.get_entity(chat_id)
+            title = getattr(entity, "title", "") or ""
+            body = html.escape(str(cfg["text"])).replace("{name}", names).replace("{group}", html.escape(title))
+            try:
+                msg = await self.client.send_message(entity, body, parse_mode="html", link_preview=False)
+            except errors.SlowModeWaitError:
+                self.log.emit(f"Welcome in “{title}” skipped: slow mode is on in that group.", "warn")
+                return
+            except (errors.ChatWriteForbiddenError, errors.ChatAdminRequiredError, errors.UserBannedInChannelError,
+                    errors.ChannelPrivateError):
+                self.log.emit(f"Couldn't post the welcome in “{title}”: you can't send messages there.", "warn")
+                return
+            except errors.FloodWaitError as e:
+                self.log.emit(f"Welcome in “{title}” skipped: Telegram asks to wait {_human_wait(e.seconds)}.", "warn")
+                return
+            last = dict(self.settings.get("welcome_last") or {})
+            previous = last.get(str(chat_id))
+            if cfg["delete_previous"] and previous:
+                try:
+                    await self.client.delete_messages(entity, [int(previous)], revoke=True)
+                except Exception:
+                    pass   # already gone, or too old to delete
+            last[str(chat_id)] = msg.id
+            self.settings.set(welcome_last=last)
+            who = "1 new member" if len(unique) == 1 else f"{len(unique)} new members"
+            self.log.emit(f"Welcomed {who} in “{title}”.", "ok")
+        except Exception as e:
+            self.log.emit(f"Welcome problem: {type(e).__name__}: {e}", "err")
