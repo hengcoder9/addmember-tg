@@ -48,8 +48,15 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; "Install update" in the app runs this installer silently with /autoupdate=1: open the app again afterwards
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: IsAutoUpdate
 
 [Code]
+function IsAutoUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:autoupdate|0}') = '1';
+end;
+
 // The data folder holds the Telegram login, settings and daily counters. Upgrades keep it;
 // on uninstall, ask whether to remove it too (the login should not be left behind by accident).
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

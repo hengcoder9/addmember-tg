@@ -12,9 +12,9 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
                                QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
-from .. import __version__
+from .. import __version__, updater
 from ..appkeys import API_HASH, API_ID
-from ..paths import DATA_DIR
+from ..paths import BASE_DIR, DATA_DIR
 from ..store import DEFAULTS
 from .widgets import COUNTRIES
 
@@ -67,6 +67,8 @@ def _version_tuple(text):
 
 class SettingsTab(QWidget):
     _update_result = Signal(str, bool)   # (message, newer version available); sent from the check thread
+    _download_progress = Signal(int, int)   # bytes done, total; sent from the download thread
+    _download_done = Signal(str, str)       # installer path, error ("" = ok); sent from the download thread
 
     def __init__(self, worker, settings, members):
         super().__init__()
@@ -209,7 +211,7 @@ class SettingsTab(QWidget):
         ver_row.addWidget(_label(f"TG Member Manager {__version__}"))
         ver_row.addStretch(1)
         self.btn_update = QPushButton("Check for updates")
-        self.btn_download = QPushButton("Download update")
+        self.btn_download = QPushButton("Install update" if updater.can_self_install() else "Download update")
         self.btn_download.setObjectName("primary")
         self.btn_download.hide()
         ver_row.addWidget(self.btn_update)
@@ -234,8 +236,12 @@ class SettingsTab(QWidget):
         self.btn_default_msg.clicked.connect(lambda: self.message.setPlainText(DEFAULTS["link_message"]))
         self.btn_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(DATA_DIR))))
         self.btn_update.clicked.connect(self.check_updates)
-        self.btn_download.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(RELEASES_URL)))
+        self.btn_download.clicked.connect(self.install_update)
         self._update_result.connect(self._show_update_result)
+        self._download_progress.connect(self._show_download_progress)
+        self._download_done.connect(self._downloaded)
+        self._release = None      # latest release JSON from the last check
+        self._installer = None    # its installer file entry, if the app can install it by itself
         self.btn_stop_rule.clicked.connect(self._stop_rule)
         self.btn_stop_daily.clicked.connect(self._stop_daily)
         self.daily.currentRowChanged.connect(lambda *_: self._rule_buttons())
@@ -392,15 +398,23 @@ class SettingsTab(QWidget):
             req = urllib.request.Request(LATEST_API, headers={"User-Agent": "TG-Member-Manager",
                                                               "Accept": "application/vnd.github+json"})
             with urllib.request.urlopen(req, timeout=10) as resp:
-                tag = json.loads(resp.read().decode("utf-8")).get("tag_name") or ""
+                release = json.loads(resp.read().decode("utf-8"))
+            tag = release.get("tag_name") or ""
         except Exception:
+            self._release = self._installer = None
             self._update_result.emit("Couldn't check for updates. Are you online? You can also open the "
                                      "releases page with Download update.", True)
             return
         latest = tag.lstrip("vV")
         if latest and _version_tuple(latest) > _version_tuple(__version__):
-            self._update_result.emit(f"Version {latest} is available (you have {__version__}). Download the "
-                                     "installer and run it: your logins and settings are kept.", True)
+            self._release = release
+            self._installer = updater.pick_installer(release) if updater.can_self_install() else None
+            if self._installer:
+                how = ("Install update downloads it, installs it and opens the app again. "
+                       "Your logins and settings are kept.")
+            else:
+                how = "Download the installer and run it: your logins and settings are kept."
+            self._update_result.emit(f"Version {latest} is available (you have {__version__}). {how}", True)
         else:
             self._update_result.emit(f"You have the latest version ({__version__}).", False)
 
@@ -409,4 +423,69 @@ class SettingsTab(QWidget):
         self.btn_update.setText("Check for updates")
         self.update_status.setText(text)
         self.update_status.show()
+        self.btn_download.setText("Install update" if self._installer else "Download update")
         self.btn_download.setVisible(offer_download)
+
+    def install_update(self):
+        """Download the new installer, check it, run it silently and close; it opens the app again."""
+        asset = self._installer
+        if not asset:
+            QDesktopServices.openUrl(QUrl(RELEASES_URL))
+            return
+        if self.members.job is not None:
+            QMessageBox.information(self, "Adding is running",
+                                    "Stop adding people on the Members tab first, then install the update.")
+            return
+        version = (self._release.get("tag_name") or "").lstrip("vV")
+        size_mb = int(asset.get("size") or 0) / 1_000_000
+        if QMessageBox.question(
+                self, "Install update",
+                f"Download TG Member Manager {version} ({size_mb:.0f} MB) and install it?\n\n"
+                "The app closes while it installs and opens again by itself. Your logins, settings and "
+                "daily counters are kept.") != QMessageBox.Yes:
+            return
+        self.btn_download.setEnabled(False)
+        self.btn_update.setEnabled(False)
+        self.btn_download.setText("Downloading…")
+        self.update_status.setText("Downloading the update… 0%")
+        self.update_status.show()
+        threading.Thread(target=self._download_thread, args=(asset,), daemon=True).start()
+
+    def _download_thread(self, asset):
+        last = [-1]
+
+        def progress(done, total):
+            pct = done * 100 // total if total else 0
+            if pct != last[0]:
+                last[0] = pct
+                self._download_progress.emit(done, total)
+        try:
+            path = updater.download(asset, progress)
+        except updater.UpdateError as e:
+            self._download_done.emit("", str(e))
+            return
+        except Exception as e:   # never leave the buttons disabled
+            self._download_done.emit("", f"Couldn't download the update ({e}).")
+            return
+        self._download_done.emit(str(path), "")
+
+    def _show_download_progress(self, done, total):
+        pct = done * 100 // total if total else 0
+        self.update_status.setText(f"Downloading the update… {pct}%  ({done / 1e6:.1f} of {total / 1e6:.1f} MB)")
+
+    def _downloaded(self, path, error):
+        if not error:
+            try:
+                updater.launch_installer(path, BASE_DIR)
+            except OSError as e:
+                error = f"Couldn't start the installer ({e})."
+        if error:
+            self.btn_download.setEnabled(True)
+            self.btn_update.setEnabled(True)
+            self.btn_download.setText("Install update")
+            self.update_status.setText(f"{error} You can also download it from the releases page: "
+                                       f"<a href='{RELEASES_URL}'>{RELEASES_URL}</a>")
+            self.update_status.setOpenExternalLinks(True)
+            return
+        self.update_status.setText("Installing the update. The app will close now and open again in a moment.")
+        QTimer.singleShot(800, self.window().close)
