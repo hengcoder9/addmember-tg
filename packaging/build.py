@@ -29,11 +29,11 @@ def version():
 
 
 def make_icon(path):
-    """Multi-size .ico (PNG entries) of the app's round "TG" badge."""
+    """Multi-size .ico (PNG entries) of the app icon (tgmanager/ui/appicon.py)."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtCore import QBuffer, QIODevice
     from PySide6.QtGui import QGuiApplication
-    from tgmanager.ui.widgets import avatar_pixmap
+    from tgmanager.ui.appicon import app_icon_pixmap
 
     app = QGuiApplication.instance() or QGuiApplication([])  # noqa: F841 (needed for QPixmap)
     sizes = (16, 24, 32, 48, 64, 128, 256)
@@ -41,7 +41,7 @@ def make_icon(path):
     for s in sizes:
         buf = QBuffer()
         buf.open(QIODevice.WriteOnly)
-        avatar_pixmap(None, "TG", s).save(buf, "PNG")
+        app_icon_pixmap(s).save(buf, "PNG")
         blobs.append(bytes(buf.data()))
     header = struct.pack("<HHH", 0, 1, len(sizes))
     offset = 6 + 16 * len(sizes)
