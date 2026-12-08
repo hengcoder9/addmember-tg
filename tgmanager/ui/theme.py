@@ -74,6 +74,8 @@ QPushButton#pill {{ border-radius: 12px; padding: 5px 22px; background: #2a3a55;
 QCheckBox {{ spacing: 7px; }}
 QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid {GRID}; border-radius: 3px; background: {FIELD}; }}
 QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url("{CHECK_IMG}"); }}
+QRadioButton::indicator {{ width: 14px; height: 14px; border: 1px solid {GRID}; border-radius: 8px; background: {FIELD}; }}
+QRadioButton::indicator:checked {{ border: 4px solid {ACCENT}; width: 8px; height: 8px; background: white; }}
 QTableView::indicator {{ width: 18px; height: 18px; border: 1px solid #6b7a94; border-radius: 4px; background: {BG}; }}
 QTableView::indicator:hover {{ border-color: {ACCENT}; }}
 QTableView::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; image: url("{CHECK_IMG}"); }}

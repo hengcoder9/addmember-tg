@@ -1083,6 +1083,11 @@ class Worker(QObject):
         if self._authorized():
             self._submit(self._revoke_link(chat_id, link))
 
+    def delete_link(self, chat_id, link, revoke_first):
+        """Delete an invite link. Telegram only deletes revoked links, so an active one is revoked first."""
+        if self._authorized():
+            self._submit(self._delete_link(chat_id, link, revoke_first))
+
     async def _load_links(self, chat_id):
         try:
             await self._load_links_inner(chat_id)
@@ -1133,12 +1138,61 @@ class Worker(QObject):
         await self._load_links(chat_id)
 
     # ------------------------------------------------------------------ post a link to your own group
-    def post_link(self, chat_id, text, pin, notify):
-        """Send one message (your invite link) to a group/channel you're an admin of, and pin it if asked."""
-        if self._authorized():
-            self._submit(self._post_link(chat_id, text, pin, notify), quiet=True)
-        else:
+    def post_link(self, chat_id, text, pin, notify, schedule=None):
+        """Send one message (your invite link) to a group/channel you're an admin of, and pin it if asked.
+
+        schedule: list of timezone-aware datetimes. Telegram keeps those as scheduled messages and posts them
+        itself at that time, even when this app is closed. Scheduled posts can't be pinned in advance.
+        """
+        if not self._authorized():
             self.posted.emit(False, "Log in first.")
+        elif schedule:
+            self._submit(self._schedule_posts(chat_id, text, schedule), quiet=True)
+        else:
+            self._submit(self._post_link(chat_id, text, pin, notify), quiet=True)
+
+    async def _schedule_posts(self, chat_id, text, times):
+        entity = self._chats.get(chat_id)
+        title = getattr(entity, "title", "the group")
+        if entity is None:
+            self.posted.emit(False, "That group isn't in your list any more. Press Refresh groups and try again.")
+            return
+        done = 0
+        problem = ""
+        for when in times:
+            try:
+                await self.client.send_message(entity, text, link_preview=True, schedule=when)
+                done += 1
+            except errors.FloodWaitError as e:
+                problem = f"Telegram asks to wait {_human_wait(e.seconds)} before scheduling more"
+            except errors.ScheduleTooMuchError:
+                problem = "Telegram allows up to 100 scheduled messages per chat, and that limit is reached"
+            except errors.ScheduleDateTooLateError:
+                problem = "Telegram can't schedule that far ahead (at most a year)"
+            except errors.ScheduleDateInvalidError:
+                problem = "that time is in the past or too close to now"
+            except (errors.ChatWriteForbiddenError, errors.ChatAdminRequiredError, errors.UserBannedInChannelError,
+                    errors.ChannelPrivateError):
+                problem = f"you aren't allowed to post in {title}"
+            except errors.RPCError as e:
+                problem = f"Telegram refused: {e.message or e}"
+            if problem:
+                break
+            if len(times) > 1:
+                await asyncio.sleep(0.5)   # gentle pace for several at once
+        first = times[0].astimezone().strftime("%d %b %Y %H:%M")
+        if done == len(times):
+            msg = (f"Scheduled your invite link in {title} for {first}." if done == 1 else
+                   f"Scheduled {done} posts of your invite link in {title}, daily from {first}.")
+            msg += " Telegram posts them even when this app is closed; see them in the chat's Scheduled messages."
+            self.log.emit(msg, "ok")
+            self.posted.emit(True, msg)
+        elif done:
+            msg = f"Scheduled {done} of {len(times)} posts in {title}, then stopped: {problem}."
+            self.log.emit(msg, "warn")
+            self.posted.emit(True, msg)
+        else:
+            self.posted.emit(False, f"Nothing scheduled: {problem}.")
 
     async def _post_link(self, chat_id, text, pin, notify):
         entity = self._chats.get(chat_id)
@@ -1177,6 +1231,17 @@ class Worker(QObject):
                 done = f"Posted your invite link in {title}, but couldn't pin it: {reason}."
         self.log.emit(done, "ok")
         self.posted.emit(True, done)
+
+    async def _delete_link(self, chat_id, link, revoke_first):
+        entity = self._chats[chat_id]
+        try:
+            if revoke_first:
+                await self.client(functions.messages.EditExportedChatInviteRequest(peer=entity, link=link, revoked=True))
+            await self.client(functions.messages.DeleteExportedChatInviteRequest(peer=entity, link=link))
+        finally:
+            self._link_cache.pop(chat_id, None)
+            await self._load_links(chat_id)
+        self.log.emit(f"Deleted {link}", "ok")
 
     # ------------------------------------------------------------------ referrals
     # A referral link is an ordinary invite link whose title starts with REF_PREFIX. Telegram keeps

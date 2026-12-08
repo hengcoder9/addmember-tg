@@ -1,9 +1,24 @@
-"""Post an invite link as a message in a group or channel you run, and pin it if you like."""
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
-                               QVBoxLayout)
+"""Post an invite link as a message in a group or channel you run: now (and pin it), or scheduled.
+
+Scheduled posts are Telegram's own scheduled messages: Telegram sends them at that time, even when this app
+or the computer is off. They're listed in the chat's "Scheduled messages", where you can edit or delete them.
+"""
+import datetime
+
+from PySide6.QtCore import QDateTime, Qt, QTime
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDateTimeEdit, QDialog, QHBoxLayout, QLabel,
+                               QPlainTextEdit, QPushButton, QRadioButton, QSpinBox, QVBoxLayout)
 
 from ..store import DEFAULTS
+
+
+MAX_DAYS = 30   # "repeat daily" up to this many posts (Telegram keeps at most 100 scheduled per chat)
+
+
+def schedule_times(start, days):
+    """Timezone-aware datetimes: start (local time), then the same time on the following days."""
+    first = start.astimezone()   # naive = local time on this computer
+    return [first + datetime.timedelta(days=i) for i in range(days)]
 
 
 def render_post(template, link, group):
@@ -18,7 +33,7 @@ class PostLinkDialog(QDialog):
     def __init__(self, parent, worker, settings, link, group, link_chat_id=None, link_name=""):
         super().__init__(parent)
         self.setWindowTitle("Post invite link to my group")
-        self.resize(560, 470)
+        self.resize(600, 560)
         self.worker = worker
         self.settings = settings
         self.link = link
@@ -68,6 +83,39 @@ class PostLinkDialog(QDialog):
         self.preview.setStyleSheet("padding: 10px;")
         lay.addWidget(self.preview)
 
+        # --- when
+        when = QHBoxLayout()
+        when.addWidget(QLabel("When:"))
+        self.now = QRadioButton("Post now")
+        self.later = QRadioButton("Schedule")
+        self.now.setChecked(True)
+        grp = QButtonGroup(self)
+        grp.addButton(self.now)
+        grp.addButton(self.later)
+        self.when_at = QDateTimeEdit()
+        self.when_at.setDisplayFormat("dd MMM yyyy  HH:mm")
+        self.when_at.setCalendarPopup(True)
+        nxt = QDateTime.currentDateTime().addSecs(3600)
+        nxt.setTime(QTime(nxt.time().hour(), 0))   # next full hour
+        self.when_at.setDateTime(nxt)
+        self.when_at.setMinimumDateTime(QDateTime.currentDateTime())
+        self.when_at.setMaximumDateTime(QDateTime.currentDateTime().addDays(360))
+        self.days = QSpinBox()
+        self.days.setRange(1, MAX_DAYS)
+        self.days.setPrefix("post on ")
+        self.days.setSuffix(" day(s) in a row")
+        self.days.setToolTip("1 = once. More = the same message at the same time every day.")
+        for w in (self.now, self.later, self.when_at, self.days):
+            when.addWidget(w)
+        when.addStretch(1)
+        lay.addLayout(when)
+        self.when_note = QLabel("Telegram sends scheduled posts itself, even when this app is closed. You'll find "
+                                "them in the chat under “Scheduled messages”, where you can change or delete them. "
+                                "They can't be pinned in advance.")
+        self.when_note.setObjectName("muted")
+        self.when_note.setWordWrap(True)
+        lay.addWidget(self.when_note)
+
         self.pin = QCheckBox("Pin it in the group (needs the admin right “Pin messages”)")
         self.pin.setChecked(bool(settings.get("post_pin")))
         self.notify = QCheckBox("Notify all members about the pinned message")
@@ -91,6 +139,9 @@ class PostLinkDialog(QDialog):
 
         self.message.textChanged.connect(self._update)
         self.pin.toggled.connect(self._update)
+        self.later.toggled.connect(self._update)
+        self.when_at.dateTimeChanged.connect(self._update)
+        self.days.valueChanged.connect(self._update)
         self.target.currentIndexChanged.connect(self._update)
         self.btn_cancel.clicked.connect(self.reject)
         self.btn_post.clicked.connect(self.post)
@@ -109,7 +160,18 @@ class PostLinkDialog(QDialog):
 
     def _update(self, *_):
         self.preview.setText(self.text())
+        later = self.later.isChecked()
+        self.when_at.setEnabled(later)
+        self.days.setEnabled(later)
+        self.when_note.setVisible(later)
+        self.pin.setVisible(not later)            # scheduled posts can't be pinned in advance
+        self.notify.setVisible(not later)
         self.notify.setEnabled(self.pin.isChecked())
+        if later:
+            n = self.days.value()
+            self.btn_post.setText("Schedule" if n == 1 else f"Schedule {n} posts")
+        else:
+            self.btn_post.setText("Post")
         self.btn_post.setEnabled(not self.posting and self.target.currentData() is not None)
 
     def post(self):
@@ -118,12 +180,20 @@ class PostLinkDialog(QDialog):
             return
         self.settings.set(post_message=self.message.toPlainText().strip() or DEFAULTS["post_message"],
                           post_pin=self.pin.isChecked(), post_notify=self.notify.isChecked())
+        schedule = None
+        if self.later.isChecked():
+            start = self.when_at.dateTime().toPython()
+            if start <= datetime.datetime.now() + datetime.timedelta(minutes=1):
+                self.status.setStyleSheet("color: #fca5a5;")
+                self.status.setText("Pick a time at least a minute from now.")
+                return
+            schedule = schedule_times(start, self.days.value())
         self.posting = True
         self._update()
         self.status.setStyleSheet("")
-        self.status.setText("Posting…")
-        self.worker.post_link(chat_id, self.text(), self.pin.isChecked(),
-                              self.pin.isChecked() and self.notify.isChecked())
+        self.status.setText("Scheduling…" if schedule else "Posting…")
+        pin = self.pin.isChecked() and not schedule
+        self.worker.post_link(chat_id, self.text(), pin, pin and self.notify.isChecked(), schedule)
 
     def _posted(self, ok, text):
         self.posting = False

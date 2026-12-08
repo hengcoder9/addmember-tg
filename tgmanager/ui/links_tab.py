@@ -57,10 +57,14 @@ class LinksTab(QWidget):
         self.btn_post.setToolTip("Post the selected link as a message in a group or channel you run, and pin it")
         self.btn_revoke = QPushButton("Revoke")
         self.btn_revoke.setObjectName("danger")
+        self.btn_delete = QPushButton("Delete")
+        self.btn_delete.setObjectName("danger")
+        self.btn_delete.setToolTip("Remove the selected link from the list for good (an active link is revoked first)")
         act.addStretch(1)
         act.addWidget(self.btn_copy)
         act.addWidget(self.btn_post)
         act.addWidget(self.btn_revoke)
+        act.addWidget(self.btn_delete)
         root.addLayout(act)
 
         new = QHBoxLayout()
@@ -94,6 +98,7 @@ class LinksTab(QWidget):
         self.btn_copy.clicked.connect(self.copy)
         self.btn_post.clicked.connect(self.post)
         self.btn_revoke.clicked.connect(self.revoke)
+        self.btn_delete.clicked.connect(self.delete)
         self.approval.toggled.connect(lambda v: self.limit.setEnabled(not v))
         worker.invite_links.connect(self.on_rows)
 
@@ -179,3 +184,20 @@ class LinksTab(QWidget):
         extra = "\n\nThis is the primary link; Telegram will make a new primary link." if r["permanent"] else ""
         if QMessageBox.question(self, "Revoke link", f"Revoke {r['link']}?\nPeople can no longer join with it.{extra}") == QMessageBox.Yes:
             self.worker.revoke_link(self.chat.currentData(), r["link"])
+
+    def delete(self):
+        r = self._current()
+        if not r:
+            QMessageBox.information(self, "Pick a link", "Select the invite link to delete first.")
+            return
+        if r["permanent"] and r["state"] == "Active":
+            QMessageBox.information(self, "Primary link", "The primary link can't be deleted. Press Revoke to "
+                                    "replace it with a new primary link; the old one can then be deleted.")
+            return
+        active = r["state"] != "Revoked"
+        name = f"“{r['title']}”  " if r["title"] else ""
+        text = (f"Delete {name}{r['link']}?\n\n" +
+                ("It's still working: it will be revoked first, so nobody can join with it any more. " if active else "") +
+                "The link and its join count disappear from this list. This can't be undone.")
+        if QMessageBox.question(self, "Delete link", text) == QMessageBox.Yes:
+            self.worker.delete_link(self.chat.currentData(), r["link"], revoke_first=active)
