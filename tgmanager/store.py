@@ -25,6 +25,8 @@ DEFAULTS = {
     "post_time": "09:00",       # last time of day picked for daily posts
     "daily_posts": [],          # every-day posts: {id, account_id, chat_id, chat_title, link, text, time,
                                 #                   scheduled_until, delete_days, created}
+    "signup_group": "",         # sign-up form helper: group name and "run by" put into the Google Form script
+    "signup_from": "",
     "auto_delete": [],          # rules for that: {id, account_id, chat_id, chat_title, link, days, created, last_post}
 }
 

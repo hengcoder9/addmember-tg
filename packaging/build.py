@@ -78,6 +78,7 @@ def main():
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
         "--name", APP_NAME, "--icon", str(icon),
         "--add-data", f"{ROOT / 'tgmanager' / 'ui' / 'assets'}{os.pathsep}tgmanager/ui/assets",
+        "--add-data", f"{ROOT / 'signup_form' / 'create_signup_form.gs'}{os.pathsep}signup_form",
         "--collect-submodules", "qrcode",
         "--exclude-module", "tkinter", "--exclude-module", "unittest",
         *(["--exclude-module", "tgmanager.appkeys_local"] if no_keys else []),

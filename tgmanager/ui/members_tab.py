@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDia
 
 from .. import listio
 from .contacts_dialog import ContactsDialog
+from .signup_dialog import SignupFormDialog
 from .theme import MUTED, STATUS_COLORS
 from .widgets import COUNTRIES, ChatCombo, Counter, avatar_pixmap
 
@@ -144,12 +145,15 @@ class MembersTab(QWidget):
         self.btn_add_one = QPushButton("+ Add person")
         self.btn_contacts = QPushButton("From contacts")
         self.btn_contacts.setToolTip("Search your saved Telegram contacts and tick who to put on the list")
+        self.btn_signup = QPushButton("Sign-up form…")
+        self.btn_signup.setToolTip("Make a Google Form where people ask to join, then import their answers")
         self.btn_remove = QPushButton("Remove selected")
         self.btn_clear = QPushButton("Clear")
         self.btn_export = QPushButton(st.standardIcon(QStyle.SP_DialogSaveButton), " Export results")
         self.file_label = QLabel("No list loaded")
         self.file_label.setObjectName("muted")
-        for b in (self.btn_import, self.btn_add_one, self.btn_contacts, self.btn_remove, self.btn_clear):
+        for b in (self.btn_import, self.btn_add_one, self.btn_contacts, self.btn_signup, self.btn_remove,
+                  self.btn_clear):
             bar.addWidget(b)
         bar.addSpacing(10)
         bar.addWidget(QLabel("Local numbers:"))
@@ -275,6 +279,7 @@ class MembersTab(QWidget):
 
         # --- wiring
         self.btn_import.clicked.connect(self.import_list)
+        self.btn_signup.clicked.connect(self.signup_form)
         self.btn_add_one.clicked.connect(self.add_one)
         self.btn_contacts.clicked.connect(self.pick_contacts)
         self.btn_remove.clicked.connect(self.remove_selected)
@@ -312,6 +317,14 @@ class MembersTab(QWidget):
         self.model.set_rows(self.rows)
         self._refresh_counters()
         self._update_buttons()
+
+    def signup_form(self):
+        group = self.chat.currentText().rsplit("  (", 1)[0] if self.chat.currentData() is not None else ""
+        SignupFormDialog(self, self.settings, group, self._import_when_free).exec()
+
+    def _import_when_free(self):
+        if self.btn_import.isEnabled():     # not while adding is running
+            self.import_list()
 
     def import_list(self):
         if self.job:
