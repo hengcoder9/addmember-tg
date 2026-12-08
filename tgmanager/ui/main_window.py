@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMainWindow, QMenu, QMessage
                                QSplitter, QTabWidget, QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 from .account_tab import AccountTab
+from .appicon import app_icon_pixmap
 from .group_members_tab import GroupMembersTab
 from .links_tab import LinksTab
 from .members_tab import MembersTab
@@ -33,6 +34,14 @@ class MainWindow(QMainWindow):
 
         # --- header
         head = QHBoxLayout()
+        head.setSpacing(12)
+        logo = QLabel()
+        dpr = self.devicePixelRatioF() or 1.0
+        pm = app_icon_pixmap(round(44 * dpr))     # drawn at screen resolution so it stays sharp
+        pm.setDevicePixelRatio(dpr)
+        logo.setPixmap(pm)
+        logo.setFixedSize(44, 44)
+        head.addWidget(logo, 0, Qt.AlignVCenter)
         title = QLabel("TG Member Manager")
         title.setObjectName("title")
         sub = QLabel("Grow your group with people who want to join")

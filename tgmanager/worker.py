@@ -178,6 +178,7 @@ class Worker(QObject):
     cleanup_done = Signal(list, int)     # auto-delete: ids of rules that are finished, posts deleted this pass
     daily_done = Signal(dict, int, str)  # daily posts: {rule id: scheduled_until ISO}, posts scheduled, problem
     group_members = Signal(object, object)  # chat id, {"rows": [...], "total": n} (None = failed to load)
+    members_hidden = Signal(object, object, str)  # chat id, "Hide members" now on/off (None = not changed), problem
 
     def __init__(self, settings, usage):
         super().__init__()
@@ -1505,8 +1506,9 @@ class Worker(QObject):
         else:
             self.group_members.emit(chat_id, None)
 
-    async def _member_count(self, entity):
-        """The chat's current member count from its full info (0 if Telegram won't say)."""
+    async def _full_info(self, entity):
+        """(member count, members hidden) from the chat's full info. The count is 0 if Telegram won't say;
+        "hidden" is True/False for a supergroup and None where Telegram has no such setting."""
         try:
             if isinstance(entity, types.Channel):
                 full = await self.client(functions.channels.GetFullChannelRequest(entity))
@@ -1516,9 +1518,40 @@ class Worker(QObject):
             n = getattr(fc, "participants_count", None)
             if n is None and getattr(fc, "participants", None) is not None:
                 n = len(getattr(fc.participants, "participants", []) or [])
-            return n or 0
+            hidden = bool(getattr(fc, "participants_hidden", False)) if getattr(entity, "megagroup", False) else None
+            return n or 0, hidden
         except Exception:
-            return 0
+            return 0, None
+
+    # Telegram's "Hide members" setting of a supergroup you administer: when on, members only see the admins.
+    def set_members_hidden(self, chat_id, hidden):
+        if self._authorized():
+            self._submit(self._set_members_hidden(chat_id, bool(hidden)))
+        else:
+            self.members_hidden.emit(chat_id, None, "Log in first.")
+
+    async def _set_members_hidden(self, chat_id, hidden):
+        entity = self._chats.get(chat_id)
+        if entity is None or not getattr(entity, "megagroup", False) or not (entity.creator or entity.admin_rights):
+            self.members_hidden.emit(chat_id, None, "This only works in a group where you're an admin.")
+            return
+        try:
+            await self.client(functions.channels.ToggleParticipantsHiddenRequest(entity, hidden))
+        except errors.ChatNotModifiedError:
+            pass   # it was already set that way
+        except errors.ChatAdminRequiredError:
+            self.members_hidden.emit(chat_id, None, "Telegram says your admin rights in this group don't allow "
+                                                    "changing this. Ask the owner.")
+            return
+        except errors.RPCError as e:
+            text = e.message or type(e).__name__
+            if "TOO_FEW" in text.upper():
+                text = "Telegram allows hiding members only in groups with at least 100 members."
+            self.members_hidden.emit(chat_id, None, f"Telegram didn't change it: {text}")
+            return
+        state = "hidden from other members" if hidden else "visible to all members"
+        self.log.emit(f"Members of “{entity.title}” are now {state}.", "ok")
+        self.members_hidden.emit(chat_id, hidden, "")
 
     async def _load_members(self, chat_id):
         try:
@@ -1533,14 +1566,14 @@ class Worker(QObject):
                     self.log.emit(f"Loaded {len(rows):,} members of “{entity.title}”…", "info")
             # For channels Telegram reports the listed count (at most 200) as the total, so also ask for the
             # chat's real member count.
-            total = max(it.total or 0, len(rows), getattr(entity, "participants_count", None) or 0,
-                        await self._member_count(entity))
+            count, hidden = await self._full_info(entity)
+            total = max(it.total or 0, len(rows), getattr(entity, "participants_count", None) or 0, count)
         except Exception:
             self.group_members.emit(chat_id, None)
             raise
         rows.sort(key=lambda r: ({"Owner": 0, "Admin": 1}.get(r["role"], 2), r["name"].lower()))
         channel = bool(getattr(entity, "broadcast", False))
-        self.group_members.emit(chat_id, {"rows": rows, "total": total, "channel": channel})
+        self.group_members.emit(chat_id, {"rows": rows, "total": total, "channel": channel, "hidden": hidden})
         if len(rows) < total:
             why = ("Telegram lists at most 200 subscribers of a channel." if channel
                    else "Telegram only lists part of very large groups.")

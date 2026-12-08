@@ -109,6 +109,7 @@ QFrame#loginCard {{ background: {FIELD}; border: 1px solid {BORDER}; border-radi
 QLabel#h1 {{ font-size: 16pt; font-weight: 700; }}
 QLabel#lead {{ color: {MUTED}; font-size: 10.5pt; }}
 QLabel#problem {{ color: #fca5a5; background: #3a2229; border: 1px solid #7f3b45; border-radius: 8px; padding: 8px 10px; }}
+QLabel#note {{ color: #bfdbfe; background: #17263d; border: 1px solid #2f4f7f; border-radius: 8px; padding: 8px 10px; }}
 QLabel#okPill {{ color: #34d399; background: #123329; border-radius: 10px; padding: 3px 12px; font-weight: 600; }}
 QFrame#seg {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 10px; }}
 QPushButton#segBtn {{ border: none; border-radius: 8px; padding: 7px 10px; color: {MUTED}; font-weight: 600; }}
