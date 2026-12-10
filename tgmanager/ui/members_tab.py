@@ -5,7 +5,7 @@ from collections import Counter as Tally
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QHeaderView,
-                               QInputDialog, QLabel, QMessageBox, QProgressBar, QPushButton, QSpinBox,
+                               QInputDialog, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QSpinBox,
                                QStyle, QTableView, QVBoxLayout, QWidget)
 
 from .. import listio
@@ -227,6 +227,20 @@ class MembersTab(QWidget):
         opts.addWidget(self.limit)
         root.addLayout(opts)
 
+        # or pick the group by pasting its link / @username
+        by_link = QHBoxLayout()
+        by_link.addWidget(QLabel("Or by link:"))
+        self.target_link = QLineEdit()
+        self.target_link.setPlaceholderText("Paste a group/channel link (t.me/name, t.me/+…) or @username, then press Use")
+        self.btn_use_link = QPushButton("Use")
+        self.target_note = QLabel("")
+        self.target_note.setObjectName("muted")
+        self.target_note.setWordWrap(True)
+        by_link.addWidget(self.target_link, 1)
+        by_link.addWidget(self.btn_use_link)
+        by_link.addWidget(self.target_note, 1)
+        root.addLayout(by_link)
+
         opts2 = QHBoxLayout()
         self.send_link = QCheckBox("If privacy settings block adding, send them the invite link instead")
         self.send_link.setChecked(bool(settings.get("send_link_on_privacy")))
@@ -300,7 +314,14 @@ class MembersTab(QWidget):
         h.sectionClicked.connect(self._header_clicked)
         self.table.installEventFilter(self)
         self.consent.toggled.connect(self._update_buttons)
-        self.chat.currentIndexChanged.connect(self._update_buttons)
+        self._lookup = 0               # number of the newest link lookup
+        self._lookup_pending = False
+        self._target_from_link = None  # group picked by the last successful link lookup
+        self.chat.currentIndexChanged.connect(self._chat_changed)
+        self.btn_use_link.clicked.connect(self.use_target_link)
+        self.target_link.returnPressed.connect(self.use_target_link)
+        self.target_link.textChanged.connect(self._update_buttons)
+        worker.target_resolved.connect(self.on_target_resolved)
         worker.row_update.connect(self.on_row_update)
         worker.progress.connect(self.on_progress)
         worker.job_state.connect(self.on_job_state)
@@ -317,6 +338,47 @@ class MembersTab(QWidget):
         self.file_label.setText(source)
         self.model.set_rows(self.rows)
         self._refresh_counters()
+        self._update_buttons()
+
+    def use_target_link(self):
+        text = self.target_link.text().strip()
+        if not text or not self.btn_use_link.isEnabled():
+            return
+        self._lookup += 1            # only the newest lookup's answer is used
+        self._lookup_pending = True
+        self._set_target_note("Looking it up…")
+        self._update_buttons()
+        self.worker.resolve_target(text, self._lookup)
+
+    def _set_target_note(self, text, status=None):
+        self.target_note.setStyleSheet(f"color: {STATUS_COLORS[status]};" if status else "")
+        self.target_note.setText(text)
+
+    def on_target_resolved(self, token, chat_id, message):
+        if token != self._lookup:
+            return                    # an older lookup, or one from before an account switch
+        self._lookup_pending = False
+        if self.job is not None:      # never change the group while people are being added
+            self._set_target_note("Not changed: wait until the current run has finished.", "Skipped")
+        elif chat_id is None:
+            self._set_target_note(message, "Skipped")
+        else:
+            idx = self.chat.findData(chat_id)
+            if idx >= 0:
+                self._target_from_link = chat_id
+                self.chat.setCurrentIndex(idx)
+                self.target_link.clear()
+                self._set_target_note(message, "Done")
+            else:
+                self._set_target_note("Couldn't select that group here. Press Refresh groups on the Account tab "
+                                      "and try again.", "Skipped")
+        self._update_buttons()
+
+    def _chat_changed(self, *_):
+        # a note about a group that is no longer selected would be misleading
+        if self.chat.currentData() != self._target_from_link and not self._lookup_pending:
+            self._target_from_link = None
+            self._set_target_note("")
         self._update_buttons()
 
     def signup_form(self):
@@ -505,6 +567,11 @@ class MembersTab(QWidget):
                 if r["status"] in ("Ready", "Checking", "Adding"):
                     r["status"], r["detail"] = "Pending", ""
             self.model.changed()
+            # forget link lookups made for the previous account
+            self._lookup += 1
+            self._lookup_pending = False
+            self._target_from_link = None
+            self._set_target_note("")
         self.account_id = account_id
         self._refresh_counters()
         self._update_buttons()
@@ -635,11 +702,14 @@ class MembersTab(QWidget):
             b.setEnabled(has_rows and not busy)
         self.btn_contacts.setEnabled(logged and not busy)
         self.btn_check.setEnabled(logged and has_rows and not busy)
-        self.btn_start.setEnabled(logged and has_rows and not busy and self.consent.isChecked()
+        looking = getattr(self, "_lookup_pending", False)   # a pasted link is still being looked up
+        self.btn_start.setEnabled(logged and has_rows and not busy and not looking and self.consent.isChecked()
                                   and self.chat.currentData() is not None)
         self.btn_pause.setEnabled(busy)
         self.btn_stop.setEnabled(busy)
         self.chat.setEnabled(not busy)
+        self.target_link.setEnabled(logged and not busy)
+        self.btn_use_link.setEnabled(logged and not busy and not looking and bool(self.target_link.text().strip()))
         self.delay.setEnabled(not busy)
         self.limit.setEnabled(not busy)
         self.send_link.setEnabled(not busy)

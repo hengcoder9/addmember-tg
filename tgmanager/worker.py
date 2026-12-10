@@ -154,6 +154,39 @@ def _adopt_legacy_session(phone):
             pass
 
 
+_INVITE_RE = re.compile(r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:\+|joinchat/)([\w-]+)", re.I)
+_TG_JOIN_RE = re.compile(r"^tg://join\?invite=([\w-]+)", re.I)
+_TME = r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/"
+_PRIVATE_POST_RE = re.compile(_TME + r"c/(\d+)(?:[/?#].*)?$", re.I)          # t.me/c/<channel id>/<msg>
+_BOOST_RE = re.compile(_TME + r"boost/([A-Za-z]\w{3,31})(?:[/?#].*)?$", re.I)  # t.me/boost/<name>
+_PUBLIC_RE = re.compile(_TME + r"(?:s/)?([A-Za-z]\w{3,31})(?:[/?#].*)?$", re.I)
+_SUBDOMAIN_RE = re.compile(r"^(?:https?://)?([A-Za-z]\w{3,31})\.t\.me/?$", re.I)  # name.t.me
+_TG_RESOLVE_RE = re.compile(r"^tg://resolve\?(?:.*&)?domain=([A-Za-z]\w{3,31})", re.I)
+_AT_RE = re.compile(r"^@([A-Za-z]\w{3,31})$")
+# t.me paths that are Telegram features, not usernames
+_RESERVED = {"joinchat", "addlist", "share", "proxy", "socks", "boost", "addstickers", "addemoji", "addtheme",
+             "setlanguage", "bg", "giftcode", "invoice", "login", "confirmphone", "iv", "contact", "m", "c"}
+
+
+def parse_chat_link(text):
+    """("invite", hash) for t.me/+… links, ("username", name) for public links/@names,
+    ("channel_id", -100…) for t.me/c/<id>/… message links, else (None, None).
+    Plain words without @ are not looked up (a group title would waste Telegram's lookup limit)."""
+    t = (text or "").strip()
+    m = _PRIVATE_POST_RE.match(t)
+    if m:
+        return "channel_id", utils.get_peer_id(types.PeerChannel(int(m.group(1))))  # -(10**12 + id)
+    for rx, kind in ((_INVITE_RE, "invite"), (_TG_JOIN_RE, "invite"), (_BOOST_RE, "username"),
+                     (_PUBLIC_RE, "username"), (_SUBDOMAIN_RE, "username"), (_TG_RESOLVE_RE, "username"),
+                     (_AT_RE, "username")):
+        m = rx.match(t)
+        if m:
+            if kind == "username" and m.group(1).lower() in _RESERVED:
+                return None, None
+            return kind, m.group(1)
+    return None, None
+
+
 def _human_wait(seconds):
     seconds = int(seconds or 0)
     if seconds < 90:
@@ -176,6 +209,7 @@ class Worker(QObject):
     password_hint = Signal(str)          # two-step verification hint
     account = Signal(dict)               # logged-in account info
     chats = Signal(list)                 # groups/channels you can manage
+    target_resolved = Signal(int, object, str)  # lookup token, chat id from a pasted link (None = no), message
     row_update = Signal(int, dict)       # row index, changed fields
     progress = Signal(dict)              # counters for the running job
     job_state = Signal(str, str)         # job kind (check|add), state (running|paused|stopped|finished)
@@ -704,44 +738,122 @@ class Worker(QObject):
         if self._authorized():
             self._submit(self._load_chats())
 
+    @staticmethod
+    def _chat_entry(e):
+        """What you may do in a group/channel you're in: a chat-list entry, or None if it's not usable."""
+        if isinstance(e, types.Channel):
+            if e.left:
+                return None
+            is_admin = bool(e.creator or e.admin_rights)
+            admin_invite = bool(e.creator or (e.admin_rights and e.admin_rights.invite_users))
+            members_invite = bool(e.megagroup
+                                  and not (e.default_banned_rights and e.default_banned_rights.invite_users)
+                                  and not (e.banned_rights and e.banned_rights.invite_users))
+            kind = "Group" if e.megagroup else "Channel"
+        elif isinstance(e, types.Chat):
+            if e.left or e.deactivated or getattr(e, "migrated_to", None):
+                return None
+            is_admin = bool(e.creator or e.admin_rights)
+            admin_invite = bool(e.creator or (e.admin_rights and e.admin_rights.invite_users))
+            members_invite = not (e.default_banned_rights and e.default_banned_rights.invite_users)
+            kind = "Basic group"
+        else:
+            return None
+        can_add = admin_invite or members_invite
+        return {
+            "id": utils.get_peer_id(e), "title": e.title, "kind": kind, "is_admin": is_admin,
+            "can_add": can_add, "can_manage_links": admin_invite,
+            "username": getattr(e, "username", None) or "",
+            "members": getattr(e, "participants_count", None),
+        }
+
     async def _load_chats(self):
         out, chats = [], {}
         async for d in self.client.iter_dialogs():
-            e = d.entity
-            if isinstance(e, types.Channel):
-                if e.left:
-                    continue
-                is_admin = bool(e.creator or e.admin_rights)
-                admin_invite = bool(e.creator or (e.admin_rights and e.admin_rights.invite_users))
-                members_invite = bool(e.megagroup
-                                      and not (e.default_banned_rights and e.default_banned_rights.invite_users)
-                                      and not (e.banned_rights and e.banned_rights.invite_users))
-                kind = "Group" if e.megagroup else "Channel"
-            elif isinstance(e, types.Chat):
-                if e.left or e.deactivated or getattr(e, "migrated_to", None):
-                    continue
-                is_admin = bool(e.creator or e.admin_rights)
-                admin_invite = bool(e.creator or (e.admin_rights and e.admin_rights.invite_users))
-                members_invite = not (e.default_banned_rights and e.default_banned_rights.invite_users)
-                kind = "Basic group"
-            else:
+            entry = self._chat_entry(d.entity)
+            if entry is None or not (entry["can_add"] or entry["is_admin"]):
                 continue
-            can_add = admin_invite or members_invite
-            if not (can_add or is_admin):
-                continue
-            pid = utils.get_peer_id(e)
-            chats[pid] = e
-            out.append({
-                "id": pid, "title": e.title, "kind": kind, "is_admin": is_admin,
-                "can_add": can_add, "can_manage_links": admin_invite,
-                "username": getattr(e, "username", None) or "",
-                "members": getattr(e, "participants_count", None),
-            })
+            chats[entry["id"]] = d.entity
+            out.append(entry)
         out.sort(key=lambda c: (not c["is_admin"], c["title"].lower()))
         self._chats = chats
         self.chat_list = out
         self.chats.emit(out)
         self.log.emit(f"Found {len(out)} groups/channels you can add people to or manage.", "info")
+
+    # --- pick the "Add to" group from a pasted link or @username
+    def resolve_target(self, text, token=0):
+        """Look up a pasted link/@username; answers with target_resolved(token, chat id or None, message)."""
+        if self._authorized(quiet=True):
+            self._submit(self._resolve_target(text, token), quiet=True)
+        else:
+            self.target_resolved.emit(token, None, "Log in first (Account tab).")
+
+    async def _resolve_target(self, text, token=0):
+        try:
+            chat_id, msg = await self._resolve_target_inner(text)
+        except errors.FloodWaitError as e:
+            chat_id, msg = None, f"Telegram asks to wait {_human_wait(e.seconds)} before looking up another link."
+        except (errors.InviteHashExpiredError, errors.InviteHashInvalidError):
+            chat_id, msg = None, "That invite link has expired or is not valid."
+        except (ValueError, errors.UsernameInvalidError, errors.UsernameNotOccupiedError):
+            chat_id, msg = None, "No group or channel found for that link or username."
+        except errors.ChannelPrivateError:
+            chat_id, msg = None, "You can't access this group or channel (you were removed or it's private)."
+        except errors.RPCError as e:
+            chat_id, msg = None, f"Telegram error: {e}"
+        except Exception as e:  # connection lost, timeout… never leave the note on "Looking it up…"
+            self.log.emit(f"Link lookup failed: {type(e).__name__}: {e}", "err")
+            chat_id, msg = None, "Couldn't look it up. Check your connection and try again."
+        self.target_resolved.emit(token, chat_id, msg)
+
+    async def _resolve_target_inner(self, text):
+        """Returns (chat id, message); chat id is None when the group can't be used."""
+        kind, value = parse_chat_link(text)
+        if not kind:
+            return None, "Paste a group link (t.me/name or t.me/+…) or a @username."
+        not_in = ("You're not in this group or channel. Join it in Telegram with this link first; "
+                  "you can only add people to a group you're in.")
+        if kind == "invite":
+            res = await self.client(functions.messages.CheckChatInviteRequest(value))
+            if not isinstance(res, types.ChatInviteAlready):
+                return None, not_in
+            entity = res.chat
+        elif kind == "channel_id":   # t.me/c/<id>/<msg>: only works for groups this account is in
+            entity = self._chats.get(value)
+            if entity is None:
+                try:
+                    entity = await self.client.get_entity(value)
+                except ValueError:
+                    return None, ("That message link is from a private group or channel this account "
+                                  "isn't in (or hasn't opened yet).")
+            entity = await self.client.get_entity(utils.get_input_peer(entity))
+        else:
+            entity = await self.client.get_entity(value)
+            if isinstance(entity, types.User):
+                return None, "That's a person's username, not a group or channel."
+            # get_entity may return a cached copy; ask again so rights are current
+            entity = await self.client.get_entity(utils.get_input_peer(entity))
+        if isinstance(entity, (types.ChatForbidden, types.ChannelForbidden)):
+            return None, "You can't access this group or channel (you were removed or it's private)."
+        entry = self._chat_entry(entity)
+        if entry is None:
+            return None, not_in
+        if not entry["can_add"]:
+            what = "channel" if entry["kind"] == "Channel" else "group"
+            return None, (f"You're in “{entry['title']}”, but you're not allowed to add people to this {what}. "
+                          f"Ask an admin for the “Add members” (invite users) right.")
+        # store the fresh entity, and refresh the lists if this group is new or its rights changed
+        self._chats[entry["id"]] = entity
+        current = getattr(self, "chat_list", None) or []
+        old = next((c for c in current if c["id"] == entry["id"]), None)
+        if old != entry:
+            lst = [c for c in current if c["id"] != entry["id"]] + [entry]
+            lst.sort(key=lambda c: (not c["is_admin"], c["title"].lower()))
+            self.chat_list = lst
+            self.chats.emit(lst)
+        self.log.emit(f"Picked “{entry['title']}” from the pasted link.", "info")
+        return entry["id"], f"Adding to “{entry['title']}”."
 
     # ------------------------------------------------------------------ jobs
     def pause(self, paused):
