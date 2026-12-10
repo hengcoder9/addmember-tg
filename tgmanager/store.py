@@ -6,6 +6,9 @@ import time
 
 from .paths import SETTINGS_FILE, USAGE_FILE
 
+MAX_DAILY = 500   # highest "max per day" the app allows
+SAFE_DAILY = 80   # above this, the app warns before adding
+
 DEFAULTS = {
     "api_id": "",
     "api_hash": "",

@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel
 from .. import __version__, updater
 from ..appkeys import API_HASH, API_ID
 from ..paths import BASE_DIR, DATA_DIR
-from ..store import DEFAULTS
+from ..store import DEFAULTS, MAX_DAILY, SAFE_DAILY
 from .widgets import COUNTRIES
 
 REPO = "hengcoder9/addmember-tg"
@@ -106,10 +106,11 @@ class SettingsTab(QWidget):
         self.delay.setFixedWidth(120)
         _row(lay, "Wait between adds", self.delay, "Minimum 10 seconds. 30 s or more is safer.")
         self.limit = QSpinBox()
-        self.limit.setRange(1, 200)
+        self.limit.setRange(1, MAX_DAILY)
         self.limit.setFixedWidth(120)
         _row(lay, "Max per day (adds + links)", self.limit,
-             "Shared by all your accounts. New accounts get limited faster; 40–80 a day is safer.")
+             f"Shared by all your accounts, up to {MAX_DAILY}. Telegram usually limits an account after "
+             f"about 50 adds a day (new accounts sooner); {SAFE_DAILY} or less is safer.")
         self.flood = QSpinBox()
         self.flood.setRange(1, 60)
         self.flood.setSuffix(" min")

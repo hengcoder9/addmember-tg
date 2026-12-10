@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFileDia
                                QStyle, QTableView, QVBoxLayout, QWidget)
 
 from .. import listio
+from ..store import MAX_DAILY, SAFE_DAILY
 from .contacts_dialog import ContactsDialog
 from .signup_dialog import SignupFormDialog
 from .theme import MUTED, STATUS_COLORS
@@ -221,7 +222,7 @@ class MembersTab(QWidget):
         opts.addWidget(self.delay)
         opts.addWidget(QLabel("Max per day (adds + links)"))
         self.limit = QSpinBox()
-        self.limit.setRange(1, 200)
+        self.limit.setRange(1, MAX_DAILY)
         self.limit.setValue(int(settings.get("daily_limit")))
         opts.addWidget(self.limit)
         root.addLayout(opts)
@@ -586,6 +587,10 @@ class MembersTab(QWidget):
         msg = (f"Add {n} of {len(todo)} selected Ready people to\n“{self.chat.currentText()}”?\n\n"
                f"One every {self.delay.value()} seconds (about {max(1, n * self.delay.value() // 60)} min). "
                f"{today}/{self.limit.value()} used today (adds + links).")
+        if self.limit.value() > SAFE_DAILY:
+            msg += (f"\n\nWarning: your daily maximum is {self.limit.value()}. Telegram usually limits an "
+                    f"account after about 50 adds in a day. If it does (PEER_FLOOD), the app stops and the "
+                    f"rest stay Ready, but the limit can last for days. {SAFE_DAILY} or less is safer.")
         if QMessageBox.question(self, "Start adding", msg) != QMessageBox.Yes:
             return
         self.bar.setRange(0, len(todo))
