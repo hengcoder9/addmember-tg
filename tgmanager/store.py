@@ -40,7 +40,14 @@ DEFAULTS = {
     # New members of your groups: one welcome per batch of joins, the previous welcome deleted.
     "welcome": {"enabled": False, "chats": [], "delete_previous": True,
                 "text": "Welcome {name} to {group}! 👋"},
-    "welcome_last": {},         # chat id -> id of the last welcome message (deleted when the next is posted)
+    "welcome_last": {},
+    # Store Posts tab: your bot posts your sale posts to your channel at set times, in turn, while the app is open.
+    "store_posts": {"enabled": False, "token": "", "channel": "", "times": ["09:00", "13:00", "19:00"],
+                    "posts": [],          # {id, text, photo (path in data/store_photos or "")}
+                    "next": 0,            # index of the post to use next
+                    "silent": False, "pin": False, "delete_previous": False},
+    # what was posted: times done (never post twice) and the bot's last post (for "delete previous")
+    "store_posts_state": {"posted_slots": [], "last_posted": {"chat": "", "bot": "", "ids": []}},         # chat id -> id of the last welcome message (deleted when the next is posted)
 }
 
 

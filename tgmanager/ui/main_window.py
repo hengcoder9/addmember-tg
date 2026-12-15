@@ -15,6 +15,7 @@ from .members_tab import MembersTab
 from .referrals_tab import ReferralsTab
 from .requests_tab import RequestsTab
 from .settings_tab import SettingsTab
+from .store_posts_tab import StorePostsTab
 from .widgets import account_avatar, avatar_pixmap, log_html
 
 
@@ -76,6 +77,7 @@ class MainWindow(QMainWindow):
         self.referrals = ReferralsTab(worker)
         self.group_members = GroupMembersTab(worker)
         self.autoreply = AutoReplyTab(worker, settings)
+        self.store_posts = StorePostsTab(settings, lambda text, level="info": self.append_log(text, level))
         self.settings_tab = SettingsTab(worker, settings, self.members)
         self.tabs.addTab(self.members, "Members")
         self.tabs.addTab(self.requests, "Join Requests")
@@ -83,6 +85,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.referrals, "Referrals")
         self.tabs.addTab(self.group_members, "Group Members")
         self.tabs.addTab(self.autoreply, "Auto Reply")
+        self.tabs.addTab(self.store_posts, "Store Posts")
         self.tabs.addTab(self.account, "Account")
         self.tabs.addTab(self.settings_tab, "Settings")
 
@@ -247,6 +250,12 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if self.members.job and QMessageBox.question(
                 self, "Job running", "A job is still running. Stop it and quit?") != QMessageBox.Yes:
+            event.ignore()
+            return
+        poster = self.store_posts.poster
+        if not poster.wait_idle(5) and QMessageBox.question(
+                self, "Store post being sent", "A store post is still being sent to your channel. Quit anyway? "
+                "(It may or may not appear.)") != QMessageBox.Yes:
             event.ignore()
             return
         self.worker.shutdown()
