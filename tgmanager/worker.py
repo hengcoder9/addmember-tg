@@ -58,6 +58,41 @@ ADD_ERRORS = {
 }
 
 
+# Telethon builds known errors as their own class (PeerFloodError, ...) whose .message is only the base name
+# ("BAD_REQUEST", "FORBIDDEN"), so the Telegram code has to come from the class.
+_CODE_BY_CLASS = {cls: code for code, cls in errors.rpcerrorlist.rpc_errors_dict.items()}
+
+
+def _rpc_code(e):
+    """The Telegram error code of an RPCError, e.g. "PEER_FLOOD"."""
+    return (_CODE_BY_CLASS.get(type(e)) or e.message or "").upper()
+
+
+def _utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2   # Telegram counts message length in UTF-16 units
+
+
+# Telegram error code when sending a chat message -> (outcome, note for the row, stop the whole run?)
+# Errors about your account stop the run; the person is left un-messaged so a later run can try again.
+MESSAGE_ERRORS = {
+    "PEER_FLOOD": ("not_tried", "Not messaged: Telegram has limited messages from this account (PEER_FLOOD). "
+                                "Stop for today.", True),
+    "USER_BANNED_IN_CHANNEL": ("not_tried", "Not messaged: Telegram has restricted this account from messaging "
+                                            "people it doesn't know.", True),
+    "USER_IS_BLOCKED": ("skipped", "Not messaged: this person blocked you", False),
+    "YOU_BLOCKED_USER": ("skipped", "Not messaged: you blocked this person", False),
+    "USER_PRIVACY_RESTRICTED": ("skipped", "Not messaged: their privacy settings don't allow it", False),
+    "PRIVACY_PREMIUM_REQUIRED": ("skipped", "Not messaged: they accept messages only from contacts or Premium users",
+                                 False),
+    "INPUT_USER_DEACTIVATED": ("skipped", "Not messaged: account deleted", False),
+    "USER_ID_INVALID": ("skipped", "Not messaged: account not valid", False),
+    "PEER_ID_INVALID": ("skipped", "Not messaged: account not valid", False),
+    "CHAT_WRITE_FORBIDDEN": ("skipped", "Not messaged: you can't write to this person", False),
+    "MESSAGE_TOO_LONG": ("not_tried", "Not messaged: the message is too long (max 4096 characters)", True),
+    "MESSAGE_EMPTY": ("not_tried", "Not messaged: the message is empty", True),
+}
+
+
 def _now():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1031,6 +1066,7 @@ class Worker(QObject):
         self.log.emit(f"[*] Adding {len(indices)} people to “{entity.title}” "
                       f"(one every {delay}s, max {limit} today).", "step")
         link_ok = bool(opts.get("send_link"))
+        no_link = set(opts.get("no_link") or ())   # rows already sent a chat message from this list
         for n, idx in enumerate(indices, 1):
             if not await self._wait_if_paused():
                 break
@@ -1050,7 +1086,8 @@ class Worker(QObject):
             # every invite request counts toward the daily cap, whether or not it worked
             if attempted and status not in ("Already member", "Ready"):
                 self.usage.add(account)
-            if status == "Privacy" and link_ok and self.usage.today_total() < limit:
+            if (status == "Privacy" and link_ok and idx not in no_link   # never a 2nd private message to one row
+                    and self.usage.today_total() < limit):
                 sent, why, stop_links = await self._send_link(entity, user, opts.get("link_message", ""))
                 if sent:
                     status, detail = "Link sent", "Couldn't add (privacy); sent them the invite link instead"
@@ -1127,7 +1164,7 @@ class Worker(QObject):
                 if not await self._sleep(e.seconds + 2):
                     return "Ready", "Stopped while waiting", False, False
             except errors.RPCError as e:
-                code = (e.message or "").upper()
+                code = _rpc_code(e)
                 status, detail, fatal = ADD_ERRORS.get(code, ("Failed", f"Telegram error: {code or e}", False))
                 return status, detail, fatal, True
 
@@ -1148,22 +1185,168 @@ class Worker(QObject):
         try:
             link = await self._invite_link_for(entity)
         except errors.RPCError as e:
-            return False, f"can't create an invite link ({e.message})", True
+            return False, f"can't create an invite link ({_rpc_code(e)})", True
         values = {"name": user.first_name or "", "group": entity.title, "link": link}
         text = re.sub(r"\{(name|group|link)\}", lambda m: values[m.group(1)], template or "{link}")
         if link not in text:
             text = f"{text}\n{link}"
         try:
-            await self.client.send_message(user, text, link_preview=True)
+            await self.client.send_message(user, text, link_preview=True, parse_mode=None)
             return True, "", False
         except errors.FloodWaitError as e:
             return False, f"Telegram asks to wait {e.seconds}s for messages", True
         except errors.RPCError as e:
-            code = (e.message or "").upper()
-            if code == "PEER_FLOOD":
+            code = _rpc_code(e)
+            if code in ("PEER_FLOOD", "USER_BANNED_IN_CHANNEL"):
                 self.log.emit("[!] Telegram limited messages from this account; stopped sending links.", "err")
                 return False, "Telegram limited messages from this account", True
             return False, code or str(e), False
+
+    # --- chat message to people on your list (who agreed), one at a time
+    def start_messaging(self, chat_id, rows, options):
+        """Send options["text"] privately to `rows`: list of (row index, {user_id, username, phone, name})."""
+        if self._authorized() and not self.busy():
+            self._job = "message"
+            self._submit(self._run_job("message", self._message_people(chat_id, rows, options)))
+
+    async def _message_people(self, chat_id, rows, opts):
+        template = (opts.get("text") or "").strip()
+        if not template:
+            self.notice.emit("No message", "Write the message first (Edit chat message…).")
+            return
+        entity = self._chats.get(chat_id) if chat_id is not None else None
+        needs_group = bool(re.search(r"\{(group|link)\}", template))
+        if needs_group and entity is None:
+            self.notice.emit("Pick a group", "The message uses {group} or {link}: choose the group in “Add to” first.")
+            return
+        link = ""
+        if "{link}" in template:
+            self._link_cache.clear()   # a link revoked in Telegram since the last run must not be sent
+            try:
+                link = await self._invite_link_for(entity)
+            except errors.RPCError as e:
+                self.notice.emit("No invite link", f"Couldn't get the group's invite link ({_rpc_code(e)}).")
+                return
+        account = self.me.id
+        limit = int(opts["daily_limit"])
+        delay = max(10, int(opts["delay"]))
+        max_wait = int(self.settings.get("max_flood_wait"))
+        stats = {"kind": "message", "total": len(rows), "processed": 0, "sent": 0, "skipped": 0, "failed": 0}
+        self.log.emit(f"[*] Sending a chat message to {len(rows)} people (one every {delay}s, "
+                      f"max {limit} adds + messages today).", "step")
+        indices = [idx for idx, _ in rows]
+        for n, (idx, person) in enumerate(rows, 1):
+            if not await self._wait_if_paused():
+                break
+            today = self.usage.today_total()
+            if today >= limit:
+                self.log.emit(f"[!] Daily limit reached ({today}/{limit} today). The rest weren't messaged.", "warn")
+                self.notice.emit("Daily limit reached", f"{today} adds and messages today. "
+                                 f"The rest can be messaged tomorrow.")
+                break
+            self.row_update.emit(idx, {"detail": "Sending message…"})
+            looked_up = idx not in self._people
+            user, problem, stop = await self._person_for_message(idx, person, max_wait)
+            if user is None:
+                fields = {"detail": problem, "time": _now()}
+                if not stop:
+                    fields["message_tried"] = True   # no such account: don't try again from this list
+                    stats["skipped"] += 1
+                self.row_update.emit(idx, fields)
+                if stop:
+                    self.log.emit(f"[!] Stopped: {problem}", "err")
+                    self.notice.emit("Stopped", problem)
+                    break
+                if looked_up and not await self._sleep(1.5):   # gentle pace for lookups, as in Check list
+                    break
+                continue
+            values = {"name": user.first_name or _display_name(user),
+                      "group": entity.title if entity is not None else "", "link": link}
+            text = re.sub(r"\{(name|group|link)\}", lambda m: values[m.group(1)], template)
+            if _utf16_len(text) > 4096:
+                outcome, detail, fatal, attempted = ("not_tried", "Not messaged: with the name and link filled in, the "
+                                                     "message is longer than Telegram allows (4096). Shorten it.", True, False)
+            else:
+                outcome, detail, fatal, attempted = await self._message_one(user, text, max_wait)
+            if attempted and outcome != "not_tried":
+                self.usage.add(account)   # every send Telegram handled counts toward the daily maximum
+            fields = {"detail": detail, "time": _now()}
+            if outcome == "sent":
+                stats["sent"] += 1
+                fields["messaged"] = True
+            elif outcome == "skipped":
+                stats["skipped"] += 1
+                fields["message_tried"] = True   # blocked / privacy / deleted: don't try again from this list
+            elif outcome == "failed":
+                stats["failed"] += 1
+                fields["message_tried"] = True
+            stats["processed"] = n
+            stats["today"] = self.usage.today_total()
+            stats["limit"] = limit
+            self.row_update.emit(idx, fields)
+            self.progress.emit(dict(stats))
+            self.log.emit(
+                f"[+] Message\n   - Index : {idx + 1}\n   - Name : {_display_name(user)}\n"
+                f"   - Username : {user.username or '-'}\n   - Result : {detail}\n"
+                f"   - Used today : {stats['today']}/{limit}",
+                {"sent": "ok", "failed": "err"}.get(outcome, "warn"))
+            if fatal:
+                self.log.emit(f"[!] Stopped: {detail}", "err")
+                self.notice.emit("Stopped", detail)
+                break
+            if n < len(indices):
+                wait = delay if attempted else 2
+                if attempted:
+                    self.log.emit(f"[~] Waiting {wait} seconds", "info")
+                if not await self._sleep(wait):
+                    break
+        self.log.emit(f"[*] Messages finished: {stats['sent']} sent, {stats['skipped']} skipped, "
+                      f"{stats['failed']} failed.", "ok")
+
+    async def _person_for_message(self, idx, person, max_wait):
+        """The Telegram user for a row: (user or None, note if None, stop the run?). Looks them up if needed,
+        e.g. after the list was edited or the account switched (that forgets earlier lookups)."""
+        user = self._people.get(idx)
+        while user is None:
+            try:
+                user = await self._resolve(person)
+            except errors.FloodWaitError as e:
+                if e.seconds > max_wait:
+                    return None, f"Not messaged: Telegram asks to wait {_human_wait(e.seconds)} for lookups", True
+                self.log.emit(f"[~] Telegram asks to wait {e.seconds}s before the next lookup.", "warn")
+                if not await self._sleep(e.seconds + 1):
+                    return None, "Not messaged: stopped while waiting", True
+                continue
+            except LookupLimited:
+                return None, "Not messaged: Telegram is limiting phone-number lookups; try later", True
+            except (ValueError, TypeError, errors.UsernameInvalidError, errors.UsernameNotOccupiedError):
+                return None, "Not messaged: no Telegram account for this username/phone", False
+            except errors.RPCError as e:
+                return None, f"Not messaged: lookup failed ({_rpc_code(e)})", False
+            if user is None:
+                return None, "Not messaged: no Telegram account for this username/phone", False
+        if not isinstance(user, types.User) or user.deleted or user.bot:
+            return None, "Not messaged: not a person's account (group, bot or deleted)", False
+        self._people[idx] = user
+        return user, "", False
+
+    async def _message_one(self, user, text, max_wait):
+        """Returns (sent | skipped | failed | not_tried, note for the row, stop the run, made a send call)."""
+        while True:
+            try:
+                await self.client.send_message(user, text, link_preview=True, parse_mode=None)  # plain text
+                return "sent", f"Message sent {datetime.datetime.now().strftime('%H:%M')}", False, True
+            except errors.FloodWaitError as e:
+                if e.seconds > max_wait:
+                    return ("not_tried", f"Not messaged: Telegram asks to wait {_human_wait(e.seconds)}",
+                            True, False)
+                self.log.emit(f"[~] Telegram asks to wait {e.seconds}s before the next message. Waiting.", "warn")
+                if not await self._sleep(e.seconds + 2):
+                    return "not_tried", "Not messaged: stopped while waiting", False, False
+            except errors.RPCError as e:
+                code = _rpc_code(e)
+                outcome, detail, fatal = MESSAGE_ERRORS.get(code, ("failed", f"Message failed: {code or e}", False))
+                return outcome, detail, fatal, True
 
     # ------------------------------------------------------------------ join requests
     def load_join_requests(self, chat_id):
@@ -1397,7 +1580,7 @@ class Worker(QObject):
                 done = f"Posted and pinned your invite link in {title}."
             except errors.RPCError as e:
                 reason = ("you need the admin right “Pin messages”"
-                          if isinstance(e, errors.ChatAdminRequiredError) or "ADMIN" in (e.message or "")
+                          if isinstance(e, errors.ChatAdminRequiredError) or "ADMIN" in _rpc_code(e)
                           else (e.message or str(e)))
                 done = f"Posted your invite link in {title}, but couldn't pin it: {reason}."
         self.log.emit(done, "ok")

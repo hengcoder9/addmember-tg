@@ -18,6 +18,9 @@ from .widgets import COUNTRIES, ChatCombo, Counter, avatar_pixmap
 COLS = ["#", "Name", "Username / Phone", "Status", "Select", "Note"]
 SEL, NOTE = 4, 5   # tick column (who to check / add) and note column
 CHECKABLE = ("Pending", "Not found", "Checking")
+# statuses of rows Telegram has looked up (the worker knows the person), so they can get a chat message
+# ("Link sent" rows already got a private message: the invite link)
+MESSAGEABLE = ("Ready", "Done", "Already member", "Privacy")
 
 
 def _who(r):
@@ -206,7 +209,7 @@ class MembersTab(QWidget):
         self._counter_timer.timeout.connect(self._refresh_counters)
 
         # --- consent + options
-        self.consent = QCheckBox("Everyone on this list agreed to be added to my group (required)")
+        self.consent = QCheckBox("Everyone on this list agreed to be added to my group and to get messages from me (required)")
         root.addWidget(self.consent)
 
         opts = QHBoxLayout()
@@ -247,6 +250,11 @@ class MembersTab(QWidget):
         self.btn_msg = QPushButton("Edit message…")
         opts2.addWidget(self.send_link)
         opts2.addWidget(self.btn_msg)
+        opts2.addSpacing(24)
+        opts2.addWidget(QLabel("Chat message:"))
+        self.btn_chat_msg = QPushButton("Edit chat message…")
+        self.btn_chat_msg.setToolTip("The private message “Send message” sends to the ticked people on your list")
+        opts2.addWidget(self.btn_chat_msg)
         opts2.addStretch(1)
         root.addLayout(opts2)
 
@@ -257,11 +265,13 @@ class MembersTab(QWidget):
         self.c_added = Counter("Added")
         self.c_already = Counter("Already in")
         self.c_link = Counter("Link sent")
+        self.c_msg = Counter("Messaged")
         self.c_skip = Counter("Skipped / failed")
         self.c_today = Counter("Used today")
-        self.c_today.setToolTip("Add requests + invite links sent today by all your accounts on this computer, "
-                                "out of the daily maximum (the limit is shared, so switching accounts doesn't raise it)")
-        for c in (self.c_total, self.c_ready, self.c_added, self.c_already, self.c_link, self.c_skip, self.c_today):
+        self.c_today.setToolTip("Add requests, invite links and chat messages sent today by all your accounts on "
+                                "this computer, out of the daily maximum (shared, so switching accounts doesn't raise it)")
+        for c in (self.c_total, self.c_ready, self.c_added, self.c_already, self.c_link, self.c_msg, self.c_skip,
+                  self.c_today):
             cnt.addWidget(c)
         root.addLayout(cnt)
 
@@ -286,6 +296,9 @@ class MembersTab(QWidget):
         act.addStretch(1)
         act.addWidget(self.btn_pause)
         act.addWidget(self.btn_stop)
+        self.btn_send_msg = QPushButton("Send message")
+        self.btn_send_msg.setToolTip("Send your chat message privately to the ticked people who were checked")
+        act.addWidget(self.btn_send_msg)
         act.addWidget(self.btn_start)
         root.addLayout(act)
         self.bar = QProgressBar()
@@ -305,6 +318,8 @@ class MembersTab(QWidget):
         self.btn_pause.clicked.connect(self.toggle_pause)
         self.btn_stop.clicked.connect(self.worker.stop)
         self.btn_msg.clicked.connect(self.edit_message)
+        self.btn_chat_msg.clicked.connect(self.edit_chat_message)
+        self.btn_send_msg.clicked.connect(self.send_message)
         self.delay.valueChanged.connect(lambda v: self.settings.set(delay=v))
         self.limit.valueChanged.connect(self._limit_changed)
         self.send_link.toggled.connect(lambda v: self.settings.set(send_link_on_privacy=v))
@@ -519,6 +534,15 @@ class MembersTab(QWidget):
         if ok and text.strip():
             self.settings.set(link_message=text.strip())
 
+    def edit_chat_message(self):
+        text, ok = QInputDialog.getMultiLineText(
+            self, "Chat message",
+            "Sent privately by “Send message” to the ticked people on your list.\n"
+            "Use {name} (their first name), and {group} / {link} for the group chosen in “Add to”:",
+            self.settings.get("chat_message"))
+        if ok and text.strip():
+            self.settings.set(chat_message=text.strip()[:4096])
+
     def _limit_changed(self, v):
         self.settings.set(daily_limit=v)
         self._refresh_counters()
@@ -554,6 +578,7 @@ class MembersTab(QWidget):
         self.c_added.set(count("Done"), STATUS_COLORS["Done"])
         self.c_already.set(count("Already member"), STATUS_COLORS["Already member"])
         self.c_link.set(count("Link sent"), STATUS_COLORS["Link sent"])
+        self.c_msg.set(sum(1 for r in self.rows if r.get("messaged")), STATUS_COLORS["Link sent"])
         self.c_skip.set(count("Skipped", "Privacy", "Not found", "Failed"), STATUS_COLORS["Skipped"])
         today = self.usage.today_total()
         self.c_today.set(f"{today}/{self.limit.value()}")
@@ -665,6 +690,65 @@ class MembersTab(QWidget):
         self.worker.start_adding(chat_id, todo, {
             "delay": self.delay.value(), "daily_limit": self.limit.value(),
             "send_link": self.send_link.isChecked(), "link_message": self.settings.get("link_message"),
+            "no_link": [i for i in todo if self.rows[i].get("messaged")],
+        })
+
+    def _messageable(self):
+        """Ticked rows that were checked (Telegram knows who they are) and weren't messaged, or tried and
+        refused (blocked, privacy, deleted), from this list yet."""
+        return [i for i in self._picked()
+                if self.rows[i]["status"] in MESSAGEABLE
+                and not self.rows[i].get("messaged") and not self.rows[i].get("message_tried")]
+
+    def send_message(self):
+        if not self.consent.isChecked():
+            QMessageBox.warning(self, "Consent needed",
+                                "Only message people who agreed to hear from you. Tick the box to confirm that "
+                                "everyone on this list agreed.")
+            return
+        text = (self.settings.get("chat_message") or "").strip()
+        if not text:
+            self.edit_chat_message()
+            text = (self.settings.get("chat_message") or "").strip()
+            if not text:
+                return
+        chat_id = self.chat.currentData()
+        if re.search(r"\{(group|link)\}", text) and chat_id is None:
+            QMessageBox.warning(self, "Pick a group", "Your message uses {group} or {link}. Choose the group in "
+                                                      "“Add to” first, or edit the message.")
+            return
+        todo = self._messageable()
+        if not todo:
+            QMessageBox.information(self, "Nobody to message",
+                                    "No ticked rows can be messaged. Press “Check list” first; people already "
+                                    "messaged from this list are not messaged again.")
+            return
+        today = self.usage.today_total()
+        left = max(0, self.limit.value() - today)
+        if left == 0:
+            QMessageBox.information(self, "Daily limit reached",
+                                    f"You already used {today} adds/messages today. Try again tomorrow.")
+            return
+        n = min(left, len(todo))
+        group = self.chat.currentText().rsplit("  (", 1)[0] if chat_id is not None else ""
+        preview = re.sub(r"\{(name|group|link)\}",
+                         lambda m: {"name": "Dara", "group": group, "link": "https://t.me/…"}[m.group(1)], text)
+        msg = (f"Send this chat message to {n} of {len(todo)} people?\n\n“{preview[:400]}”\n\n"
+               f"One every {self.delay.value()} seconds (about {max(1, n * self.delay.value() // 60)} min). "
+               f"{today}/{self.limit.value()} used today (adds + links + messages).\n\n"
+               f"Telegram limits accounts that message many people who don't know them. If it does "
+               f"(PEER_FLOOD), the app stops; messaging only people who asked for it keeps you safe.")
+        if self.limit.value() > SAFE_DAILY:
+            msg += (f"\n\nWarning: your daily maximum is {self.limit.value()}. Private messages to people who "
+                    f"don't have you in their contacts get an account limited faster than adds. "
+                    f"{SAFE_DAILY} or less a day is safer.")
+        if QMessageBox.question(self, "Send message", msg) != QMessageBox.Yes:
+            return
+        self.bar.setRange(0, len(todo))
+        self.bar.setValue(0)
+        people = [(i, {k: self.rows[i].get(k) for k in ("user_id", "username", "phone", "name")}) for i in todo]
+        self.worker.start_messaging(chat_id, people, {
+            "delay": self.delay.value(), "daily_limit": self.limit.value(), "text": text,
         })
 
     def toggle_pause(self):
@@ -675,7 +759,7 @@ class MembersTab(QWidget):
         if self.bar.maximum() != p.get("total", 0):
             self.bar.setRange(0, max(1, p.get("total", 0)))
         self.bar.setValue(p.get("processed", 0))
-        if p.get("kind") == "add":
+        if p.get("kind") in ("add", "message"):
             self.c_today.set(f"{p.get('today', 0)}/{p.get('limit', self.limit.value())}")
 
     def on_job_state(self, kind, state):
@@ -688,6 +772,8 @@ class MembersTab(QWidget):
                     r["status"], r["detail"] = "Pending", ""
                 elif r["status"] == "Adding":
                     r["status"], r["detail"] = "Ready", ""
+                if r["detail"] == "Sending message…":
+                    r["detail"] = ""
             self.model.changed()
             self._refresh_counters()
         self._update_buttons()
@@ -705,6 +791,7 @@ class MembersTab(QWidget):
         looking = getattr(self, "_lookup_pending", False)   # a pasted link is still being looked up
         self.btn_start.setEnabled(logged and has_rows and not busy and not looking and self.consent.isChecked()
                                   and self.chat.currentData() is not None)
+        self.btn_send_msg.setEnabled(logged and has_rows and not busy and not looking and self.consent.isChecked())
         self.btn_pause.setEnabled(busy)
         self.btn_stop.setEnabled(busy)
         self.chat.setEnabled(not busy)
